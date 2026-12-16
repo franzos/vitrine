@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.5] - 2026-12-16
+
+### Added
+- Hide and unhide images
+- Library, Hidden and Defect views
+- Delete to trash or through a configured command, after asking
+- Index errors shown in the info panel
+- Adjustable thumbnail size, kept across restarts
+
 ## [0.1.4] - 2026-11-18
 
 ### Changed
