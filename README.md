@@ -4,6 +4,8 @@ My photos land in a dated folder tree via [shelf](https://github.com/franzos/she
 
 vitrine never modifies image files, and deletes them only when you ask. It keeps a catalog database, a thumbnail cache and a place-name database, nothing else. Apart from `geo fetch` and `faces fetch`, it doesn't use the network.
 
+![vitrine: folder tree, thumbnail grid and the people panel](assets/screenshot.jpg)
+
 - Images: JPEG, PNG, WebP, GIF (first frame), TIFF, HEIC, AVIF, JXL, and RAW (DNG, Nikon, Sony, Panasonic, Olympus, Fujifilm) via the embedded preview.
 - Videos get a thumbnail, a duration badge and their capture date; Enter in the viewer opens them in the configured player. This needs `ffmpeg` and `ffprobe` on `PATH`; without them, videos show as placeholders. Faces and locations don't apply to videos.
 
