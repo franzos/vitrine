@@ -150,6 +150,21 @@ impl Env {
         .unwrap()
     }
 
+    /// `(hidden_at, error)` of the row at `rel`.
+    fn curation(&self, rel: &str) -> (Option<i64>, Option<String>) {
+        self.catalog()
+            .query_row(
+                "SELECT hidden_at, error FROM images WHERE path = ?1",
+                [self.tree.join(rel).to_str().unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn catalog(&self) -> Connection {
+        Connection::open(self.data_dir().join("catalog.db")).unwrap()
+    }
+
     fn thumbs_db(&self) -> PathBuf {
         self.home().join(".cache/vitrine/thumbs.db")
     }
@@ -575,6 +590,78 @@ fn unreadable_header_is_recorded_once() {
 
     let run = env.index(&[]);
     assert_eq!((count(&run, "hashed"), count(&run, "failed")), (0, 1));
+}
+
+#[test]
+fn index_error_is_kept_until_the_file_indexes_cleanly() {
+    let env = Env::new(true);
+    fs::write(env.tree.join("2024/broken.jpg"), b"not an image").unwrap();
+    env.index(&[]);
+    let (_, error) = env.curation("2024/broken.jpg");
+    assert!(error.is_some_and(|e| !e.is_empty()));
+    assert_eq!(env.curation("2024/jpeg.jpg"), (None, None));
+
+    fs::copy(
+        env.tree.join("2024/jpeg.jpg"),
+        env.tree.join("2024/broken.jpg"),
+    )
+    .unwrap();
+    let run = env.index(&[]);
+    assert_eq!(count(&run, "changed"), 1);
+    assert_eq!(env.curation("2024/broken.jpg"), (None, None));
+    assert!(env.row("2024/broken.jpg").unwrap().width.is_some());
+}
+
+#[test]
+fn rows_without_dimensions_are_reread_after_migrating_to_v11() {
+    let env = Env::new(true);
+    fs::write(env.tree.join("2024/broken.jpg"), b"not an image").unwrap();
+    env.index(&[]);
+    let jpeg = env.tree.join("2024/jpeg.jpg");
+    // the v10 schema: the same tables without the curation columns
+    env.catalog()
+        .execute_batch(&format!(
+            "UPDATE images SET width = NULL, height = NULL WHERE path = '{}';
+             ALTER TABLE images DROP COLUMN hidden_at;
+             ALTER TABLE images DROP COLUMN error;
+             PRAGMA user_version = 10;",
+            jpeg.display()
+        ))
+        .unwrap();
+
+    let run = env.index(&[]);
+    assert_eq!((count(&run, "hashed"), count(&run, "changed")), (2, 2));
+    let row = env.row("2024/jpeg.jpg").unwrap();
+    assert!(row.width.is_some() && row.height.is_some());
+    assert!(env.curation("2024/broken.jpg").1.is_some());
+
+    let run = env.index(&[]);
+    assert_eq!(count(&run, "hashed"), 0);
+}
+
+#[test]
+fn hidden_survives_a_touch_but_not_new_content() {
+    let env = Env::new(true);
+    env.index(&[]);
+    env.catalog()
+        .execute("UPDATE images SET hidden_at = 1", [])
+        .unwrap();
+
+    fs::File::options()
+        .write(true)
+        .open(env.tree.join("2024/png.png"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    fs::copy(
+        env.tree.join("2025/orientation-6.jpg"),
+        env.tree.join("2024/jpeg.jpg"),
+    )
+    .unwrap();
+    let run = env.index(&[]);
+    assert_eq!(count(&run, "changed"), 2);
+    assert_eq!(env.curation("2024/png.png").0, Some(1));
+    assert_eq!(env.curation("2024/jpeg.jpg").0, None);
 }
 
 #[test]

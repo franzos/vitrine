@@ -43,6 +43,19 @@ impl NavSet {
         true
     }
 
+    /// Drops the cursor's entry; the cursor stays at its index, else moves to the last entry.
+    pub fn remove_current(&mut self) {
+        let Some(index) = self.cursor.filter(|&i| i < self.entries.len()) else {
+            return;
+        };
+        self.entries.remove(index);
+        self.cursor = self
+            .entries
+            .len()
+            .checked_sub(1)
+            .map(|last| index.min(last));
+    }
+
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -196,6 +209,21 @@ mod tests {
                 duration_ms: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn remove_current_moves_to_the_next_then_the_previous() {
+        let mut nav = NavSet::new(entries(&[1, 2, 3]));
+        nav.remove_current();
+        assert_eq!(nav.len(), 3);
+        nav.set_cursor(1);
+        nav.remove_current();
+        assert_eq!(nav.current().map(|e| e.id), Some(ImageId(3)));
+        nav.remove_current();
+        assert_eq!(nav.current().map(|e| e.id), Some(ImageId(1)));
+        nav.remove_current();
+        assert!(nav.is_empty());
+        assert_eq!(nav.cursor(), None);
     }
 
     #[test]

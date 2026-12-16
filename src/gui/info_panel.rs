@@ -350,6 +350,11 @@ fn details(ui: &mut egui::Ui, image: &Image, size: Option<Vec2>) {
         .id_salt("info_details")
         .default_open(true)
         .show(ui, |ui| {
+            if let Some(error) = &image.error {
+                ui.weak("Index error");
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.add_space(4.0);
+            }
             field(ui, "Path", &image.path.display().to_string());
             let taken = image
                 .taken_at

@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, ToSql, Transaction, params};
 
 use super::images::prefix_range;
 use super::people::{self, Person, PersonId};
+use super::view::View;
 use crate::db::{Error, Result, Sha256, path_str};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -284,7 +285,7 @@ pub fn of_image(
          WHERE fc.sha256 = ?1 AND fc.model_id = ?2 AND fc.not_a_face = 0
            AND fc.score >= ?3 AND min(fc.w, fc.h) >= ?4
          ORDER BY fc.x, fc.id",
-        people::COLUMNS
+        people::columns(View::Library)
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(
@@ -337,9 +338,12 @@ pub fn mark_clustered(conn: &Connection, model: ModelId) -> Result<()> {
     Ok(())
 }
 
-pub fn of_person(conn: &Connection, person: PersonId) -> Result<Vec<FaceId>> {
-    let mut stmt =
-        conn.prepare("SELECT id FROM faces WHERE person_id = ?1 ORDER BY score DESC, id")?;
+/// Faces with an image in `view`, best first.
+pub fn of_person(conn: &Connection, person: PersonId, view: View) -> Result<Vec<FaceId>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT f.id FROM faces f WHERE f.person_id = ?1 AND {} ORDER BY f.score DESC, f.id",
+        view.has_image("f.sha256")
+    ))?;
     let rows = stmt.query_map([person.0], |row| row.get(0).map(FaceId))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -436,6 +440,7 @@ pub(crate) mod tests {
                 taken_at: None,
                 duration_ms: None,
                 codec: None,
+                error: None,
             },
         )
         .unwrap()
@@ -785,7 +790,7 @@ pub(crate) mod tests {
                 h: 80.0,
             }
         );
-        let ada_row = people::list(&conn, model).unwrap().remove(0);
+        let ada_row = people::list(&conn, model, View::Library).unwrap().remove(0);
         assert_eq!(got[2].person.as_ref(), Some(&ada_row));
         assert_eq!(got[3].person, None);
 

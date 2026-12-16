@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod db;
 pub mod decode;
+pub mod delete;
 pub mod faces;
 pub mod geo;
 pub mod gui;

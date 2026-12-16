@@ -14,6 +14,7 @@ use rusqlite::Connection;
 
 use crate::catalog::faces::{self, AssignedBy, ClusterFace, ModelId};
 use crate::catalog::people::{self, PersonId};
+use crate::catalog::view::View;
 use crate::config;
 
 /// Nearest neighbours considered per face, unless `faces.min_neighbours` asks for more.
@@ -117,7 +118,7 @@ fn merge_close(
     if faces.is_empty() {
         return Ok(0);
     }
-    let named: HashSet<PersonId> = people::list(conn, model)?
+    let named: HashSet<PersonId> = people::list(conn, model, View::Library)?
         .into_iter()
         .filter(|p| p.name.is_some())
         .map(|p| p.id)
@@ -464,6 +465,7 @@ mod tests {
     use rusqlite::params;
 
     use super::*;
+    use crate::catalog::faces::tests::image;
     use crate::catalog::faces::{FaceId, NewFace, Rect, insert_scan, register_model};
     use crate::catalog::temp;
 
@@ -518,6 +520,7 @@ mod tests {
                 crop: b"jpeg",
             };
             ids.extend(insert_scan(&tx, &sha, model, &[face]).unwrap());
+            image(&tx, &format!("/p/{}.jpg", next + n), sha);
         }
         tx.commit().unwrap();
         ids
@@ -541,7 +544,7 @@ mod tests {
     }
 
     fn people_of(conn: &Connection, model: ModelId) -> Vec<PersonId> {
-        people::list(conn, model)
+        people::list(conn, model, View::Library)
             .unwrap()
             .iter()
             .map(|p| p.id)
@@ -827,7 +830,7 @@ mod tests {
                 people_merged: 0
             }
         );
-        let list = people::list(&conn, m).unwrap();
+        let list = people::list(&conn, m, View::Library).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!((list[0].id, list[0].name.as_deref()), (ada, Some("Ada")));
         assert!(!people_of(&conn, m).contains(&unnamed));
@@ -985,7 +988,7 @@ mod tests {
                 .chain(&other_faces[3..])
                 .map(|f| row(conn, *f))
                 .collect();
-            let people: Vec<_> = people::list(conn, m)
+            let people: Vec<_> = people::list(conn, m, View::Library)
                 .unwrap()
                 .into_iter()
                 .filter(|p| p.id == ada || p.id == ignored)
@@ -1007,7 +1010,7 @@ mod tests {
         assert_eq!(row(&conn, ada_faces[3]), (None, Some(AssignedBy::Manual)));
         assert_eq!(row(&conn, other_faces[3]), (None, Some(AssignedBy::Manual)));
         // the unnamed person's faces were automatic, so they form a new person
-        let list = people::list(&conn, m).unwrap();
+        let list = people::list(&conn, m, View::Library).unwrap();
         assert_eq!(list.len(), 3);
         assert!(!list.iter().any(|p| p.id == other));
         let regrouped = person_of(&conn, other_faces[0]).unwrap();
@@ -1093,7 +1096,10 @@ mod tests {
         incremental(&mut conn, a, &config()).unwrap();
         let pa = person_of(&conn, on_a[0]).unwrap();
         crate::catalog::edit(&mut conn, |tx| people::rename(tx, pa, Some("Ada")));
-        let before = (snapshot(&conn, a), people::list(&conn, a).unwrap());
+        let before = (
+            snapshot(&conn, a),
+            people::list(&conn, a, View::Library).unwrap(),
+        );
 
         let on_b = add(
             &mut conn,
@@ -1104,7 +1110,10 @@ mod tests {
         assert_eq!((outcome.people_created, outcome.faces_assigned), (1, 3));
         recluster(&mut conn, b, &config()).unwrap();
         assert_eq!(
-            (snapshot(&conn, a), people::list(&conn, a).unwrap()),
+            (
+                snapshot(&conn, a),
+                people::list(&conn, a, View::Library).unwrap()
+            ),
             before
         );
         let pb = person_of(&conn, on_b[0]).unwrap();

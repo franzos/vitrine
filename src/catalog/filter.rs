@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension};
 use super::faces::ModelId;
 use super::images::{ENTRY_ORDER, Entry, ImageId, entry_from_row, prefix_range};
 use super::people::PersonId;
+use super::view::{ACTIVE, View};
 use crate::db::{Result, Sha256, path_str};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -57,6 +58,7 @@ pub struct PlaceSel {
 /// A face counts when it isn't marked not-a-face, scores at least `min_score`, and both box sides are at least `min_face_size`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Filter {
+    pub view: View,
     /// Face criteria apply only with a model.
     pub model: Option<ModelId>,
     pub min_score: f32,
@@ -130,7 +132,7 @@ pub fn point_of(conn: &Connection, sha256: &Sha256) -> Result<Option<(f64, f64)>
         .query_row(
             &format!(
                 "SELECT {LAT}, {LON} FROM images i{COORD_JOINS}
-                 WHERE i.sha256 = ?1 AND i.status = 'active' AND i.kind = 'image'
+                 WHERE i.sha256 = ?1 AND {ACTIVE} AND i.kind = 'image'
                    AND {LAT} IS NOT NULL AND {LON} IS NOT NULL
                  LIMIT 1"
             ),
@@ -147,7 +149,8 @@ fn base(folder: &Path, filter: &Filter, coords: bool) -> Result<(String, Vec<Val
     if coords || filter.area.is_some() {
         sql.push_str(COORD_JOINS);
     }
-    sql.push_str("\n         WHERE i.path >= ? AND i.path < ? AND i.status = 'active'");
+    sql.push_str("\n         WHERE i.path >= ? AND i.path < ? AND ");
+    sql.push_str(filter.view.sql());
     let mut params = vec![Value::Text(lower), Value::Text(upper)];
     if let Some(model) = filter.model {
         faces_sql(&mut sql, &mut params, model, filter);
@@ -268,6 +271,7 @@ mod tests {
                 taken_at: None,
                 duration_ms: None,
                 codec: None,
+                error: None,
             },
         )
         .unwrap();
@@ -302,6 +306,7 @@ mod tests {
 
     fn filter(model: ModelId) -> Filter {
         Filter {
+            view: View::Library,
             model: Some(model),
             min_score: 0.6,
             min_face_size: 40,
@@ -563,7 +568,11 @@ mod tests {
             }),
             ["a/other.jpg"]
         );
-        assert!(people::list(&lib.conn, lib.model).unwrap().is_empty());
+        assert!(
+            people::list(&lib.conn, lib.model, View::Library)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn place(geoname_id: i64, name: &str, region_code: &str, country_code: &str) -> Place {
@@ -740,9 +749,10 @@ mod tests {
     fn entries_sql_matches_the_single_query_builder() {
         let old = |folder: &str, filter: &Filter| {
             let (lower, upper) = prefix_range(folder);
-            let mut sql = String::from(
+            let mut sql = format!(
                 "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms FROM images i
-         WHERE i.path >= ? AND i.path < ? AND i.status = 'active'",
+         WHERE i.path >= ? AND i.path < ? AND {}",
+                View::Library.sql()
             );
             let mut params = vec![Value::Text(lower), Value::Text(upper)];
             if let Some(model) = filter.model {
@@ -1190,7 +1200,7 @@ mod tests {
             );
         }
         let started = Instant::now();
-        let n = people::list(&conn, model).unwrap().len();
+        let n = people::list(&conn, model, View::Library).unwrap().len();
         println!("people list  {n:>6} people  {:?}", started.elapsed());
     }
 }

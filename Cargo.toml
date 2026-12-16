@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.95"
 authors = ["Franz Geffke <mail@gofranz.com>"]
 license = "GPL-3.0-only"
-description = "Read-only image catalog and viewer with optional face recognition"
+description = "Image catalog and viewer with optional face recognition"
 repository = "https://github.com/franzos/vitrine"
 readme = "README.md"
 keywords = ["photos", "image-viewer", "catalog", "face-recognition", "egui"]
@@ -22,7 +22,7 @@ vendored = ["libheif-rs/embedded-libheif", "turbojpeg/cmake"]
 [package.metadata.deb]
 maintainer = "Franz Geffke <mail@gofranz.com>"
 section = "graphics"
-extended-description = "Local viewer for a dated photo folder tree, with place filters, a world map and optional face grouping. Never modifies image files."
+extended-description = "Local viewer for a dated photo folder tree, with place filters, a world map and optional face grouping. Never modifies image files; deletes only when you ask."
 features = ["vendored"]
 # eframe loads GL, Wayland and X11 at runtime, so dpkg-shlibdeps doesn't see them.
 depends = "$auto, libegl1, libgl1, libwayland-client0, libxkbcommon0, libx11-6, libxcursor1, libxi6, libxrandr2"
@@ -41,7 +41,7 @@ anyhow = "1.0.104"
 ashpd = { version = "0.14.0", default-features = false, features = ["async-io", "open_uri"] }
 clap = { version = "4.6.7", features = ["derive"] }
 directories = "6.0.0"
-eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
 file-format = "0.29.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "tiff"] }
 jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
@@ -59,6 +59,7 @@ sha2 = "0.11.0"
 thiserror = "2.0.21"
 tiff = "0.11.3"
 toml = "1.1.7"
+trash = { version = "5.4.2", default-features = false, features = ["freedesktop", "jiff"] }
 tract-onnx = { version = "0.23.10", default-features = false }
 turbojpeg = { version = "1.5.1", default-features = false, features = ["pkg-config"] }
 ureq = { version = "3.4.2", default-features = false, features = ["rustls"] }

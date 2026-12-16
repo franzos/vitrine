@@ -12,6 +12,7 @@ use rusqlite::{Connection, Transaction};
 use super::crops::Crops;
 use crate::catalog::faces::{self, AssignedBy, FaceId};
 use crate::catalog::people::{self, Person, PersonId};
+use crate::catalog::view::View;
 use crate::db;
 
 const ROW: f32 = 52.0;
@@ -102,6 +103,8 @@ pub struct PeoplePanel {
     open: Option<Open>,
     crops: Crops,
     error: Option<String>,
+    /// Faces count, and open people show faces, only with an image in this view.
+    view: View,
 }
 
 struct Open {
@@ -134,6 +137,7 @@ impl PeoplePanel {
             open: None,
             crops: Crops::new(catalog_db),
             error: None,
+            view: View::Library,
         }
     }
 
@@ -153,15 +157,21 @@ impl PeoplePanel {
     }
 
     /// Closes the open person when it's gone or hidden.
-    pub fn reload(&mut self, conn: &Connection, model: faces::ModelId) -> db::Result<()> {
-        self.people = people::list(conn, model)?;
+    pub fn reload(
+        &mut self,
+        conn: &Connection,
+        model: faces::ModelId,
+        view: View,
+    ) -> db::Result<()> {
+        self.view = view;
+        self.people = people::list(conn, model, view)?;
         if let Some(open) = &mut self.open {
             let visible = self
                 .people
                 .iter()
                 .any(|p| p.id == open.id && (self.show_ignored || !p.ignored));
             if visible {
-                open.faces = faces::of_person(conn, open.id)?;
+                open.faces = faces::of_person(conn, open.id, view)?;
                 open.merge_into = open
                     .merge_into
                     .filter(|into| self.people.iter().any(|p| p.id == *into));
@@ -234,7 +244,7 @@ impl PeoplePanel {
     pub fn open(&mut self, conn: &Connection, id: PersonId) {
         self.error = None;
         let mut open = Open::new(id);
-        match faces::of_person(conn, id) {
+        match faces::of_person(conn, id, self.view) {
             Ok(faces) => open.faces = faces,
             Err(e) => self.error = Some(e.to_string()),
         }

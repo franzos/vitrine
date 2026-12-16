@@ -1,6 +1,7 @@
 use rusqlite::{Connection, Row, Transaction, params};
 
 use super::faces::{FaceId, ModelId};
+use super::view::View;
 use crate::db::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -16,12 +17,18 @@ pub struct Person {
     pub cover: Option<FaceId>,
 }
 
-/// Selects from `people p`; the face count is column 4 of the five.
-pub(crate) const COLUMNS: &str = "p.id, p.name, p.ignored,
-     (SELECT count(*) FROM faces f WHERE f.person_id = p.id),
-     (SELECT f.id FROM faces f WHERE f.person_id = p.id ORDER BY f.score DESC, f.id LIMIT 1)";
+/// Selects from `people p`; the face count is column 4 of the five. Faces count, and cover, only with an image in `view`.
+pub(crate) fn columns(view: View) -> String {
+    let shown = view.has_image("f.sha256");
+    format!(
+        "p.id, p.name, p.ignored,
+     (SELECT count(*) FROM faces f WHERE f.person_id = p.id AND {shown}),
+     (SELECT f.id FROM faces f WHERE f.person_id = p.id AND {shown}
+      ORDER BY f.score DESC, f.id LIMIT 1)"
+    )
+}
 
-/// Reads [`COLUMNS`] starting at column `start`.
+/// Reads [`columns`] starting at column `start`.
 pub(crate) fn from_row(row: &Row<'_>, start: usize) -> rusqlite::Result<Person> {
     Ok(Person {
         id: PersonId(row.get(start)?),
@@ -151,11 +158,12 @@ pub fn delete_empty_unnamed(conn: &Connection, model: ModelId) -> Result<usize> 
 }
 
 /// Named by name, then unnamed by face count (most first), ties by id.
-pub fn list(conn: &Connection, model: ModelId) -> Result<Vec<Person>> {
+pub fn list(conn: &Connection, model: ModelId, view: View) -> Result<Vec<Person>> {
     let sql = format!(
-        "SELECT {COLUMNS} FROM people p
+        "SELECT {} FROM people p
          WHERE p.model_id = ?1
-         ORDER BY p.name IS NULL, p.name, 4 DESC, p.id"
+         ORDER BY p.name IS NULL, p.name, 4 DESC, p.id",
+        columns(view)
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([model.0], |row| from_row(row, 0))?;
@@ -165,7 +173,7 @@ pub fn list(conn: &Connection, model: ModelId) -> Result<Vec<Person>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::faces::tests::scan;
+    use crate::catalog::faces::tests::{image, scan};
     use crate::catalog::faces::{self, AssignedBy, register_model};
     use crate::catalog::{edit, temp};
 
@@ -182,7 +190,7 @@ mod tests {
         edit(&mut conn, |tx| rename(tx, ada, Some("Ada")));
         edit(&mut conn, |tx| set_ignored(tx, unnamed, true));
 
-        let got = list(&conn, model).unwrap();
+        let got = list(&conn, model, View::Library).unwrap();
         let summary: Vec<_> = got
             .iter()
             .map(|p| (p.id, p.name.as_deref(), p.ignored))
@@ -196,20 +204,21 @@ mod tests {
             ]
         );
         edit(&mut conn, |tx| rename(tx, bob, None));
-        assert_eq!(list(&conn, model).unwrap()[1].name, None);
+        assert_eq!(list(&conn, model, View::Library).unwrap()[1].name, None);
     }
 
     #[test]
     fn create_from_face_names_a_person_of_the_faces_model() {
         let (_dir, mut conn) = temp();
         let model = register_model(&conn, "m", "d", 2).unwrap();
+        image(&conn, "/p/1.jpg", [1; 32]);
         let face = scan(&mut conn, [1; 32], model, 1)[0];
         let mut ada = None;
         edit(&mut conn, |tx| {
             ada = Some(create_from_face(tx, face, Some("Ada"))?);
             Ok(())
         });
-        let got = list(&conn, model).unwrap();
+        let got = list(&conn, model, View::Library).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(
             (Some(got[0].id), got[0].name.as_deref(), got[0].faces),
@@ -229,6 +238,7 @@ mod tests {
     fn merge_moves_faces_as_manual_and_keeps_a_name() {
         let (_dir, mut conn) = temp();
         let model = register_model(&conn, "m", "d", 2).unwrap();
+        image(&conn, "/p/1.jpg", [1; 32]);
         let ids = scan(&mut conn, [1; 32], model, 3);
         let from = create(&conn, model).unwrap();
         let into = create(&conn, model).unwrap();
@@ -242,7 +252,7 @@ mod tests {
         tx.commit().unwrap();
 
         assert_eq!(
-            list(&conn, model).unwrap(),
+            list(&conn, model, View::Library).unwrap(),
             [Person {
                 id: into,
                 name: Some("Ada".to_owned()),
@@ -260,6 +270,7 @@ mod tests {
     fn absorb_skips_named_sources_and_ignored_targets() {
         let (_dir, mut conn) = temp();
         let model = register_model(&conn, "m", "d", 2).unwrap();
+        image(&conn, "/p/1.jpg", [1; 32]);
         let ids = scan(&mut conn, [1; 32], model, 3);
         let from = create(&conn, model).unwrap();
         let named = create(&conn, model).unwrap();
@@ -291,7 +302,11 @@ mod tests {
                 (Some(into), Some(AssignedBy::Manual)),
             ]
         );
-        let left: Vec<_> = list(&conn, model).unwrap().iter().map(|p| p.id).collect();
+        let left: Vec<_> = list(&conn, model, View::Library)
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
         assert_eq!(left, [named, into, ignored]);
     }
 
@@ -311,10 +326,14 @@ mod tests {
         faces::assign(&conn, ids[0], used, AssignedBy::Auto).unwrap();
 
         assert_eq!(delete_empty_unnamed(&conn, model).unwrap(), 1);
-        let left: Vec<_> = list(&conn, model).unwrap().iter().map(|p| p.id).collect();
+        let left: Vec<_> = list(&conn, model, View::Library)
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
         assert!(!left.contains(&empty));
         assert_eq!(left.len(), 3);
-        assert_eq!(list(&conn, other).unwrap()[0].id, elsewhere);
+        assert_eq!(list(&conn, other, View::Library).unwrap()[0].id, elsewhere);
     }
 
     #[test]
@@ -365,6 +384,7 @@ mod tests {
             score,
             ..faces::tests::face(&e)
         };
+        image(&conn, "/p/1.jpg", [1; 32]);
         let tx = conn.transaction().unwrap();
         let ids = faces::insert_scan(
             &tx,
@@ -382,7 +402,7 @@ mod tests {
         faces::assign(&conn, ids[2], many, AssignedBy::Auto).unwrap();
         edit(&mut conn, |tx| rename(tx, zed, Some("Zed")));
 
-        let got: Vec<_> = list(&conn, model)
+        let got: Vec<_> = list(&conn, model, View::Library)
             .unwrap()
             .into_iter()
             .map(|p| (p.id, p.faces, p.cover))

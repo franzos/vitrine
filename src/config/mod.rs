@@ -37,6 +37,8 @@ pub enum ConfigError {
     EmptyPlayer,
     #[error("geo.event_gap_hours must be at least 1")]
     EventGapHours,
+    #[error("delete.command must name a command when delete.mode is \"command\"")]
+    EmptyDeleteCommand,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -46,6 +48,7 @@ pub struct Config {
     pub faces: Faces,
     pub geo: Geo,
     pub viewer: Viewer,
+    pub delete: Delete,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -118,6 +121,23 @@ impl Default for Viewer {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Delete {
+    pub mode: DeleteMode,
+    /// Command and leading arguments for `mode = "command"`; image paths are appended.
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeleteMode {
+    /// Freedesktop trash.
+    #[default]
+    Trash,
+    Command,
+}
+
 impl Config {
     /// Expands `~` in roots against `home`; a missing file yields the defaults.
     pub fn load(path: &Path, home: &Path) -> Result<Self, ConfigError> {
@@ -168,6 +188,11 @@ impl Config {
         if self.viewer.player.first().is_none_or(String::is_empty) {
             return Err(ConfigError::EmptyPlayer);
         }
+        if self.delete.mode == DeleteMode::Command
+            && self.delete.command.first().is_none_or(String::is_empty)
+        {
+            return Err(ConfigError::EmptyDeleteCommand);
+        }
         Ok(self)
     }
 }
@@ -208,6 +233,8 @@ mod tests {
         assert_eq!(config.geo.event_gap_hours, 6);
         assert_eq!(config.viewer.external, ["oculante"]);
         assert_eq!(config.viewer.player, ["xdg-open"]);
+        assert_eq!(config.delete.mode, DeleteMode::Trash);
+        assert!(config.delete.command.is_empty());
     }
 
     #[test]
@@ -342,6 +369,28 @@ mod tests {
             let text = format!("[viewer]\nexternal = {bad}\n");
             assert!(matches!(parse(&text), Err(ConfigError::EmptyExternal)));
         }
+    }
+
+    #[test]
+    fn delete_section_parses() {
+        let config = parse("[delete]\nmode = \"trash\"\n").unwrap();
+        assert_eq!(config.delete.mode, DeleteMode::Trash);
+        let config =
+            parse("[delete]\nmode = \"command\"\ncommand = [\"shelf\", \"retire\", \"--\"]\n")
+                .unwrap();
+        assert_eq!(config.delete.mode, DeleteMode::Command);
+        assert_eq!(config.delete.command, ["shelf", "retire", "--"]);
+        assert!(toml::from_str::<Config>("[delete]\nmode = \"unlink\"\n").is_err());
+        assert!(toml::from_str::<Config>("[delete]\ncmd = []\n").is_err());
+    }
+
+    #[test]
+    fn empty_delete_command_rejected() {
+        for bad in ["", "command = []\n", "command = [\"\"]\n"] {
+            let text = format!("[delete]\nmode = \"command\"\n{bad}");
+            assert!(matches!(parse(&text), Err(ConfigError::EmptyDeleteCommand)));
+        }
+        assert!(parse("[delete]\ncommand = []\n").is_ok());
     }
 
     #[test]

@@ -10,8 +10,10 @@ use eframe::glow;
 use rusqlite::Connection;
 
 use super::basemap::NaturalEarth;
+use super::confirm::{Answer, Confirm};
+use super::deleting::{Deleting, Finished};
 use super::filter_bar::{FilterBar, PlaceOptions};
-use super::grid::{Action, Grid};
+use super::grid::{Action, Grid, MAX_TILE, MIN_TILE};
 use super::indexing::{Indexing, Update};
 use super::info_panel::{Info, InfoData};
 use super::loader::Loader;
@@ -22,8 +24,9 @@ use super::tree::{self, Folder};
 use super::viewer::{self, Places, Viewer};
 use crate::catalog::faces::ModelId;
 use crate::catalog::geo::{Location, LocationSummary};
-use crate::catalog::images::{Entry, ImageId, Kind};
+use crate::catalog::images::{Entry, ImageId, Kind, Status};
 use crate::catalog::runs::RunStats;
+use crate::catalog::view::View;
 use crate::catalog::{self, filter};
 use crate::config::{self, Paths};
 use crate::db::{self, Sha256};
@@ -36,6 +39,8 @@ use crate::nav::{NavSet, Selection};
 const MAX_WORKERS: usize = 4;
 /// Shortest gap between catalog re-reads while an index run streams changes.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+/// eframe storage key of the grid's tile size.
+const TILE_KEY: &str = "tile";
 
 /// Offer to apply the last set place to the rest of its event.
 struct Suggestion {
@@ -69,6 +74,7 @@ pub struct VitrineApp {
     roots: Vec<PathBuf>,
     faces: config::Faces,
     geo_config: config::Geo,
+    delete: config::Delete,
     catalog: Option<Connection>,
     /// Opened on the first manual edit; the GUI otherwise only reads.
     writer: Option<Connection>,
@@ -109,6 +115,9 @@ pub struct VitrineApp {
     message: Option<String>,
     refresh_error: Option<String>,
     indexing: Option<Indexing>,
+    /// Asks before a delete; drawn over the grid and the viewer.
+    confirm: Option<Confirm>,
+    deleting: Option<Deleting>,
     progress: Progress,
     started: bool,
     /// The catalog changed since the last re-read.
@@ -140,6 +149,7 @@ impl VitrineApp {
             roots: roots.to_vec(),
             faces: config.faces.clone(),
             geo_config: config.geo.clone(),
+            delete: config.delete.clone(),
             catalog: None,
             writer: None,
             model: None,
@@ -169,6 +179,8 @@ impl VitrineApp {
             message,
             refresh_error: None,
             indexing: None,
+            confirm: None,
+            deleting: None,
             progress: Progress::Idle,
             started: false,
             stale: false,
@@ -198,10 +210,10 @@ impl VitrineApp {
     /// A shown event ignores folder and filters; face criteria apply only when faces are enabled and the model is known.
     fn entries(&self, conn: &Connection, folder: &Path) -> crate::db::Result<Vec<Entry>> {
         if let Some(suggestion) = self.suggestion.as_ref().filter(|s| s.shown) {
-            return catalog::images::entries_by_id(conn, &suggestion.members);
+            return catalog::images::entries_by_id(conn, &suggestion.members, View::Library);
         }
         if !self.filter_bar.is_active() {
-            return catalog::images::entries_under(conn, folder);
+            return catalog::images::entries_under(conn, folder, self.filter_bar.view);
         }
         filter::entries(conn, folder, &self.filter())
     }
@@ -238,7 +250,10 @@ impl VitrineApp {
         let Some(conn) = &self.catalog else {
             return;
         };
-        if let Err(e) = self.places.reload(conn, &mut self.filter_bar.place) {
+        if let Err(e) = self
+            .places
+            .reload(conn, &mut self.filter_bar.place, self.filter_bar.view)
+        {
             self.message = Some(format!("cannot read places: {e}"));
         }
     }
@@ -296,6 +311,132 @@ impl VitrineApp {
             Ok(())
         })
         .is_some()
+    }
+
+    /// Hides `ids`, or unhides them with `hide` false.
+    fn set_hidden(&mut self, ids: &[ImageId], hide: bool) {
+        let hidden_at = hide.then(db::now_ms);
+        self.write(|conn| catalog::images::set_hidden(conn, ids, hidden_at));
+    }
+
+    fn target_ids(&self) -> Vec<ImageId> {
+        self.targets().iter().map(|e| e.id).collect()
+    }
+
+    /// Hide, Unhide or Delete on the targets; ignored while a delete runs.
+    fn act_on_targets(&mut self, action: Action) {
+        if self.deleting.is_some() {
+            return;
+        }
+        match action {
+            Action::Hide => self.set_hidden(&self.target_ids(), true),
+            Action::Unhide => self.set_hidden(&self.target_ids(), false),
+            Action::Delete => self.ask_delete(self.target_ids()),
+            Action::Open(_) => {}
+        }
+    }
+
+    /// Hides or unhides the viewer's image, which then leaves the viewer when the view no longer lists it.
+    fn hide_current(&mut self, hide: bool) {
+        let Some(id) = self.nav.current().map(|e| e.id) else {
+            return;
+        };
+        if self.deleting.is_some() {
+            return;
+        }
+        self.set_hidden(&[id], hide);
+        if std::mem::take(&mut self.kept) {
+            self.nav.remove_current();
+        }
+    }
+
+    /// Neither an index run nor another delete is under way.
+    fn can_delete(&self) -> bool {
+        self.indexing.is_none() && self.deleting.is_none()
+    }
+
+    /// A no-op while the dialog is open, so a held Delete key doesn't rebuild it.
+    fn ask_delete(&mut self, ids: Vec<ImageId>) {
+        if self.confirm.is_none() && self.can_delete() && !ids.is_empty() {
+            self.confirm = Some(Confirm::new(ids, &self.delete));
+        }
+    }
+
+    fn show_confirm(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = &mut self.confirm else {
+            return;
+        };
+        match confirm.show(ctx) {
+            None => {}
+            Some(Answer::Cancel) => self.confirm = None,
+            Some(Answer::Delete) => {
+                if let Some(confirm) = self.confirm.take() {
+                    self.start_delete(&confirm.ids, ctx);
+                }
+            }
+        }
+    }
+
+    /// Deletes the files of the active rows among `ids` on a background thread.
+    fn start_delete(&mut self, ids: &[ImageId], ctx: &egui::Context) {
+        if !self.can_delete() {
+            self.message = Some("cannot delete while indexing".to_owned());
+            return;
+        }
+        let Some(conn) = &self.catalog else {
+            self.message = Some("cannot delete before the catalog exists".to_owned());
+            return;
+        };
+        let mut targets = Vec::with_capacity(ids.len());
+        for &id in ids {
+            match catalog::images::get(conn, id) {
+                Ok(Some(image)) if image.status == Status::Active => {
+                    targets.push((image.id, image.path));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.message = Some(format!("cannot read the images to delete: {e}"));
+                    return;
+                }
+            }
+        }
+        let skipped = ids.len() - targets.len();
+        if targets.is_empty() {
+            self.message = Some(format!("0 deleted, {skipped} skipped"));
+            return;
+        }
+        match Deleting::start(self.delete.clone(), targets, skipped, ctx.clone()) {
+            Ok(deleting) => self.deleting = Some(deleting),
+            Err(e) => self.message = Some(format!("cannot start deleting: {e}")),
+        }
+    }
+
+    /// Marks the rows whose file is gone missing; the viewer moves on from a deleted image.
+    fn poll_deleting(&mut self) {
+        let Some(finished) = self.deleting.as_ref().and_then(Deleting::poll) else {
+            return;
+        };
+        self.deleting = None;
+        let gone = match finished {
+            Finished::Done { gone, summary } => {
+                self.message = Some(summary);
+                gone
+            }
+            Finished::Stopped => {
+                self.message =
+                    Some("delete stopped unexpectedly; some files may be gone".to_owned());
+                return;
+            }
+        };
+        if gone.is_empty() {
+            return;
+        }
+        let current_gone =
+            self.viewer.is_open() && self.nav.current().is_some_and(|e| gone.contains(&e.id));
+        self.write(|conn| catalog::images::set_status_many(conn, &gone, Status::Missing));
+        if current_gone && std::mem::take(&mut self.kept) {
+            self.nav.remove_current();
+        }
     }
 
     /// The selection, else the cursor image.
@@ -356,9 +497,9 @@ impl VitrineApp {
     fn suggest(&mut self, place: &Place, anchors: &[ImageId]) -> Option<Suggestion> {
         let conn = self.catalog.as_ref()?;
         let gap_secs = i64::from(self.geo_config.event_gap_hours) * 3600;
-        let found = catalog::geo::event_items(conn).and_then(|items| {
+        let found = catalog::geo::event_items(conn, View::Library).and_then(|items| {
             let members = events_of(&items, gap_secs, anchors);
-            let unlocated = catalog::geo::unlocated(conn, &members)?.len();
+            let unlocated = catalog::geo::unlocated(conn, &members, View::Library)?.len();
             Ok((members, unlocated))
         });
         match found {
@@ -380,7 +521,7 @@ impl VitrineApp {
         let (Some(conn), Some(suggestion)) = (&self.catalog, &self.suggestion) else {
             return;
         };
-        let shas = match catalog::geo::unlocated(conn, &suggestion.members) {
+        let shas = match catalog::geo::unlocated(conn, &suggestion.members, View::Library) {
             Ok(shas) => shas,
             Err(e) => {
                 self.message = Some(format!("cannot read the event: {e}"));
@@ -421,7 +562,10 @@ impl VitrineApp {
                     ui.label(prompt);
                     if ui.button("Apply").clicked() {
                         Some(SuggestionAction::Apply)
-                    } else if ui.button(if shown { "Hide" } else { "Show" }).clicked() {
+                    } else if ui
+                        .button(if shown { "Hide event" } else { "Show event" })
+                        .clicked()
+                    {
                         Some(SuggestionAction::Toggle)
                     } else if ui.button("Dismiss").clicked() {
                         Some(SuggestionAction::Dismiss)
@@ -595,14 +739,15 @@ impl VitrineApp {
         };
         let mut folders = Vec::new();
         for root in &self.roots {
-            let counts = catalog::images::folder_counts_under(conn, root)
+            let counts = catalog::images::folder_counts_under(conn, root, self.filter_bar.view)
                 .map_err(|e| format!("{}: {e}", root.display()))?;
             folders.push(Folder::build(root, &counts));
         }
         self.folders = folders;
-        self.recent = catalog::geo::recent(conn).map_err(|e| e.to_string())?;
+        let view = self.filter_bar.view;
+        self.recent = catalog::geo::recent(conn, view).map_err(|e| e.to_string())?;
         self.places
-            .reload(conn, &mut self.filter_bar.place)
+            .reload(conn, &mut self.filter_bar.place, view)
             .map_err(|e| e.to_string())?;
         if self.faces.enabled {
             self.model =
@@ -610,7 +755,7 @@ impl VitrineApp {
             match self.model {
                 Some(model) => {
                     self.people_panel
-                        .reload(conn, model)
+                        .reload(conn, model, view)
                         .map_err(|e| e.to_string())?;
                     let people = self.people_panel.people();
                     self.filter_bar
@@ -645,8 +790,9 @@ impl VitrineApp {
         Ok(())
     }
 
+    /// Waits for a running delete, whose rows an index run would race.
     pub fn rescan(&mut self, ctx: &egui::Context) {
-        if self.indexing.is_some() || self.roots.is_empty() {
+        if self.indexing.is_some() || self.deleting.is_some() || self.roots.is_empty() {
             return;
         }
         match Indexing::start(
@@ -770,6 +916,8 @@ impl VitrineApp {
             self.rescan(ui.ctx());
         }
         self.poll_indexing(ui.ctx());
+        self.poll_deleting();
+        self.show_confirm(ui.ctx());
         let in_viewer = self.viewer.is_open();
         if in_viewer {
             self.show_suggestion(ui, gl);
@@ -783,6 +931,9 @@ impl VitrineApp {
                 coords: self.point,
                 recent: &self.recent,
             };
+            self.viewer.hidden = self.filter_bar.view == View::Hidden;
+            self.viewer.can_delete = self.can_delete();
+            self.viewer.can_hide = self.deleting.is_none();
             let (crops, people) = self.people_panel.crops_and_people();
             let mut info = Info {
                 data: self.info.as_ref(),
@@ -810,6 +961,12 @@ impl VitrineApp {
                     ui.ctx().request_repaint();
                 }
                 Some(viewer::Action::Edit(edit)) => self.edit(&edit),
+                Some(viewer::Action::Hide) => self.hide_current(true),
+                Some(viewer::Action::Unhide) => self.hide_current(false),
+                Some(viewer::Action::Delete) => {
+                    let current = self.nav.current().map(|e| e.id);
+                    self.ask_delete(current.into_iter().collect());
+                }
                 Some(viewer::Action::OpenPerson(person)) => {
                     self.viewer.close(gl);
                     self.grid.reveal();
@@ -826,12 +983,24 @@ impl VitrineApp {
             return;
         }
         let mut view = self.view;
-        let (rescan, filtered, pick) = Panel::top("filter_bar")
+        let shown_view = self.filter_bar.view;
+        let hidden = shown_view == View::Hidden;
+        let can_delete = self.can_delete();
+        let (rescan, filtered, pick, act) = Panel::top("filter_bar")
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let enabled = self.indexing.is_none() && !self.roots.is_empty();
+                    let enabled = self.indexing.is_none()
+                        && self.deleting.is_none()
+                        && !self.roots.is_empty();
                     let rescan = ui
                         .add_enabled(enabled, egui::Button::new("Rescan"))
+                        .on_disabled_hover_text(if self.deleting.is_some() {
+                            "Wait for the delete to finish"
+                        } else if self.indexing.is_some() {
+                            "Indexing"
+                        } else {
+                            "No roots configured"
+                        })
                         .clicked();
                     ui.selectable_value(&mut view, MainView::Grid, "Grid");
                     ui.selectable_value(&mut view, MainView::Map, "Map");
@@ -840,19 +1009,45 @@ impl VitrineApp {
                         .then(|| self.people_panel.people());
                     let filtered = self.filter_bar.show(ui, people, &self.places);
                     if self.view == MainView::Map {
-                        return (rescan, filtered, None);
+                        return (rescan, filtered, None, None);
                     }
-                    if !self.selection.is_empty() {
+                    let mut act = None;
+                    let targets = self.targets().len();
+                    if targets > 0 {
                         ui.separator();
-                        ui.label(format!("{} selected", self.selection.len()));
-                        if ui.button("Clear selection").clicked() {
-                            self.selection.clear();
+                        if !self.selection.is_empty() {
+                            ui.label(format!("{} selected", self.selection.len()));
+                            if ui.button("Clear selection").clicked() {
+                                self.selection.clear();
+                            }
+                        }
+                        let (label, hide) = if hidden {
+                            ("Unhide", Action::Unhide)
+                        } else {
+                            ("Hide", Action::Hide)
+                        };
+                        let idle = self.deleting.is_none();
+                        if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+                            act = Some(hide);
+                        }
+                        let delete = ui
+                            .add_enabled(
+                                can_delete,
+                                egui::Button::new(format!("Delete ({targets})")),
+                            )
+                            .on_disabled_hover_text(if idle {
+                                "Wait for indexing to finish"
+                            } else {
+                                "Deleting"
+                            });
+                        if delete.clicked() {
+                            act = Some(Action::Delete);
                         }
                     }
                     ui.separator();
                     self.show_location_label(ui);
                     let pick = self.show_set_location(ui);
-                    (rescan, filtered, pick)
+                    (rescan, filtered, pick, act)
                 })
                 .inner
             })
@@ -870,13 +1065,40 @@ impl VitrineApp {
             let targets: Vec<Entry> = self.targets().into_iter().cloned().collect();
             self.locate_event(&pick, &targets);
         }
-        if filtered {
+        if let Some(act) = act {
+            self.act_on_targets(act);
+        }
+        if self.filter_bar.view != shown_view {
+            self.selection.clear();
+            self.leave_event(gl);
+            self.refresh();
+            if self.nav.cursor().is_some() {
+                self.grid.reveal();
+            } else {
+                self.grid.reset_scroll();
+            }
+        } else if filtered {
             self.leave_event(gl);
             self.reload_places();
             self.apply_filter();
         }
         Panel::bottom("status").show(ui, |ui| {
-            ui.label(self.status());
+            if self.view != MainView::Grid {
+                ui.label(self.status());
+                return;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mut tile = self.grid.tile();
+                let slider = egui::Slider::new(&mut tile, MIN_TILE..=MAX_TILE)
+                    .step_by(16.0)
+                    .show_value(false);
+                if ui.add(slider).on_hover_text("Thumbnail size").changed() {
+                    self.grid.set_tile(tile);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(self.status());
+                });
+            });
         });
         if !in_viewer {
             self.show_suggestion(ui, gl);
@@ -902,15 +1124,27 @@ impl VitrineApp {
         }
         match self.view {
             MainView::Grid => {
-                CentralPanel::default().show(ui, |ui| {
-                    if let Some(Action::Open(index)) =
-                        self.grid.show(ui, &mut self.nav, &mut self.selection)
-                    {
+                let action = CentralPanel::default()
+                    .show(ui, |ui| {
+                        self.grid.show(
+                            ui,
+                            &mut self.nav,
+                            &mut self.selection,
+                            hidden,
+                            can_delete,
+                            self.deleting.is_none(),
+                        )
+                    })
+                    .inner;
+                match action {
+                    Some(Action::Open(index)) => {
                         self.nav.set_cursor(index);
                         self.viewer.open();
                         ui.ctx().request_repaint();
                     }
-                });
+                    Some(action) => self.act_on_targets(action),
+                    None => {}
+                }
             }
             MainView::Map => self.show_map(ui, gl),
         }
@@ -953,7 +1187,7 @@ impl VitrineApp {
         if !output.wanted.is_empty()
             && let Some(conn) = &self.catalog
         {
-            match catalog::images::entries_by_id(conn, &output.wanted) {
+            match catalog::images::entries_by_id(conn, &output.wanted, self.filter_bar.view) {
                 Ok(entries) => {
                     self.samples = Some(entries);
                     ui.ctx().request_repaint();
@@ -1149,6 +1383,10 @@ impl eframe::App for VitrineApp {
         self.show(ui, frame.gl().map(AsRef::as_ref));
     }
 
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, TILE_KEY, &self.grid.tile());
+    }
+
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
         self.indexing = None;
         if let Some(gl) = gl {
@@ -1159,7 +1397,7 @@ impl eframe::App for VitrineApp {
 
 /// Opens the viewer window on `roots` and blocks until it's closed.
 pub fn run(paths: &Paths, roots: &[PathBuf], config: &config::Config) -> anyhow::Result<()> {
-    let app = VitrineApp::new(paths, roots, config);
+    let mut app = VitrineApp::new(paths, roots, config);
     let icon =
         eframe::icon_data::from_png_bytes(include_bytes!("../../assets/com.gofranz.vitrine.png"))?;
     let options = eframe::NativeOptions {
@@ -1169,9 +1407,18 @@ pub fn run(paths: &Paths, roots: &[PathBuf], config: &config::Config) -> anyhow:
             .with_app_id("com.gofranz.vitrine")
             .with_icon(icon)
             .with_inner_size([1280.0, 800.0]),
+        persistence_path: Some(paths.data_dir.join("app.ron")),
         ..Default::default()
     };
-    eframe::run_native("vitrine", options, Box::new(|_cc| Ok(Box::new(app))))
+    let setup = move |cc: &eframe::CreationContext<'_>| {
+        // the grid uses Ctrl +/-/0 for its tile size
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        if let Some(tile) = cc.storage.and_then(|s| eframe::get_value(s, TILE_KEY)) {
+            app.grid.set_tile(tile);
+        }
+        Ok(Box::new(app) as Box<dyn eframe::App>)
+    };
+    eframe::run_native("vitrine", options, Box::new(setup))
         .map_err(|e| anyhow!("cannot open the viewer window: {e}"))
 }
 
@@ -1781,6 +2028,83 @@ mod tests {
         assert!(harness.query_by_label("Clear selection").is_none());
     }
 
+    #[test]
+    fn gui_command_keys_resize_tiles_and_leave_ui_zoom() {
+        let fixture = fixture();
+        let mut harness = harness(&fixture);
+        let pixels_per_point = harness.ctx.pixels_per_point();
+        let columns = harness.state().grid.layout().columns;
+
+        for key in [
+            egui::Key::Equals,
+            egui::Key::Plus,
+            egui::Key::Equals,
+            egui::Key::Equals,
+        ] {
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, key);
+            harness.run_steps(1);
+        }
+        assert_eq!(harness.state().grid.tile(), 256.0);
+        assert!(harness.state().grid.layout().columns < columns);
+        for _ in 0..8 {
+            harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Minus);
+            harness.run_steps(1);
+        }
+        assert_eq!(harness.state().grid.tile(), 128.0);
+        assert!(harness.state().grid.layout().columns > columns);
+        assert_eq!(harness.ctx.pixels_per_point(), pixels_per_point);
+
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+        harness.run_steps(1);
+        assert_eq!(harness.state().grid.tile(), 192.0);
+        assert_eq!(harness.state().grid.layout().columns, columns);
+        assert_eq!(harness.ctx.pixels_per_point(), pixels_per_point);
+    }
+
+    #[test]
+    fn gui_tile_slider_changes_columns() {
+        use eframe::egui::accesskit::Role;
+
+        let fixture = fixture();
+        let mut harness = harness(&fixture);
+        let columns = harness.state().grid.layout().columns;
+        let cursor = harness.state().nav().cursor();
+        let left = harness.get_by_role(Role::Slider).rect().left_center();
+        harness.hover_at(left);
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos: left,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run_steps(1);
+        }
+        assert_eq!(harness.state().grid.tile(), MIN_TILE);
+        assert!(harness.state().grid.layout().columns > columns);
+        assert_eq!(harness.state().nav().cursor(), cursor);
+    }
+
+    #[test]
+    fn gui_command_scroll_resizes_tiles_without_scrolling() {
+        let fixture = fixture();
+        let mut harness = harness(&fixture);
+        let first = harness.state().nav().entries()[0].path.clone();
+        let first = first.file_name().unwrap().to_str().unwrap().to_owned();
+        harness.get_by_label(&first).hover();
+        harness.run_steps(1);
+        let top = harness.get_by_label(&first).rect().top();
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -100.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::COMMAND,
+        });
+        harness.run_steps(30);
+        assert!(harness.state().grid.tile() < 192.0);
+        assert_eq!(harness.get_by_label(&first).rect().top(), top);
+    }
+
     struct Faces {
         first: crate::catalog::people::PersonId,
         second: crate::catalog::people::PersonId,
@@ -1870,7 +2194,7 @@ mod tests {
         let model = catalog::faces::model_by_name(&conn, MODEL_NAME)
             .unwrap()
             .unwrap();
-        catalog::people::list(&conn, model).unwrap()
+        catalog::people::list(&conn, model, View::Library).unwrap()
     }
 
     /// `(person, assigned_by, not_a_face)` of `face`.
@@ -2650,18 +2974,18 @@ mod tests {
         set(&mut harness, "png.png", "lis");
         harness.get_by_label(prompt);
 
-        click(&mut harness, "Show");
+        click(&mut harness, "Show event");
         assert_eq!(file_names(harness.state()), event);
         harness.get_by_label_contains("5 items in this event");
-        click(&mut harness, "Hide");
+        click(&mut harness, "Hide event");
         assert_eq!(harness.state().nav().len(), A.len() + B.len() + 1);
-        click(&mut harness, "Show");
+        click(&mut harness, "Show event");
         click(&mut harness, &format!("b ({})", B.len() + 1));
         assert_eq!(harness.state().nav().len(), B.len() + 1);
         harness.get_by_label(prompt);
-        harness.get_by_label("Show");
+        harness.get_by_label("Show event");
 
-        click(&mut harness, "Show");
+        click(&mut harness, "Show event");
         click(&mut harness, "No location");
         let names = file_names(harness.state());
         assert_eq!(names.len(), B.len() - 1, "{names:?}");
@@ -2671,10 +2995,10 @@ mod tests {
                 .all(|n| n.starts_with("b/") && n != "b/heic.heic")
         );
         harness.get_by_label(prompt);
-        harness.get_by_label("Show");
+        harness.get_by_label("Show event");
         click(&mut harness, "Clear filters");
 
-        click(&mut harness, "Show");
+        click(&mut harness, "Show event");
         assert_eq!(file_names(harness.state()), event);
         click(&mut harness, "Dismiss");
         assert!(
@@ -2691,7 +3015,7 @@ mod tests {
         harness.run_steps(1);
         click(&mut harness, LISBON_LABEL);
         harness.get_by_label(prompt);
-        click(&mut harness, "Show");
+        click(&mut harness, "Show event");
         assert_eq!(harness.state().opened(), None);
         assert_eq!(file_names(harness.state()), event);
         open_in_viewer(&mut harness, "png.png");
@@ -2700,7 +3024,7 @@ mod tests {
         assert_eq!(harness.state().nav().len(), A.len());
 
         set(&mut harness, "png.png", "lis");
-        click(&mut harness, "Show");
+        click(&mut harness, "Show event");
         open_in_viewer(&mut harness, "png.png");
         click(&mut harness, "Apply");
         assert_eq!(harness.state().opened(), None);
@@ -3368,6 +3692,328 @@ mod tests {
         assert!(app.samples.is_none());
     }
 
+    fn hidden_at(fixture: &Fixture, file: &str) -> Option<i64> {
+        let conn = catalog::open_read_only(&fixture.paths.catalog_db()).unwrap();
+        catalog::images::get_by_path(&conn, &fixture.tree.join(file))
+            .unwrap()
+            .unwrap()
+            .hidden_at
+    }
+
+    type FacesOf = BTreeMap<crate::catalog::people::PersonId, u64>;
+
+    /// `(entries, folder count, countries, faces per person)` as the app shows them.
+    fn shown(app: &VitrineApp) -> (Vec<String>, u64, Vec<String>, FacesOf) {
+        let mut names = file_names(app);
+        names.sort();
+        let countries = app
+            .places
+            .countries()
+            .iter()
+            .map(|(code, _, _)| code.clone())
+            .collect();
+        let faces = app
+            .people_panel
+            .people()
+            .iter()
+            .map(|p| (p.id, p.faces))
+            .collect();
+        (names, app.folders[0].count, countries, faces)
+    }
+
+    fn click(harness: &mut Harness<'_, VitrineApp>, label: &str) {
+        harness.get_by_label(label).click();
+        harness.run_steps(2);
+    }
+
+    #[test]
+    fn gui_hiding_follows_the_view_and_survives_a_rescan() {
+        let (fixture, faces) = face_fixture();
+        let mut conn = catalog::open(&fixture.paths.catalog_db()).unwrap();
+        let tx = conn.transaction().unwrap();
+        catalog::geo::set_manual(&tx, &sha_of(&fixture, "a/jpeg.jpg"), &paris(None), 1).unwrap();
+        let lisbon = catalog::geo::tests::place(LISBON, "Lisbon");
+        catalog::geo::set_manual(&tx, &sha_of(&fixture, "a/png.png"), &lisbon, 1).unwrap();
+        tx.commit().unwrap();
+        let all = A.len() + B.len() + 1;
+        let mut harness = face_harness(&fixture, true);
+        let people = |first, second| BTreeMap::from([(faces.first, first), (faces.second, second)]);
+        let (names, count, countries, counts) = shown(harness.state());
+        assert_eq!((names.len(), count), (all, all as u64));
+        assert_eq!(
+            (countries, counts),
+            (vec!["FR".to_owned(), "PT".to_owned()], people(2, 2))
+        );
+
+        click(&mut harness, "jpeg.jpg");
+        click(&mut harness, "Hide");
+        assert!(hidden_at(&fixture, "a/jpeg.jpg").is_some());
+        let (names, count, countries, counts) = shown(harness.state());
+        assert!(!names.contains(&"a/jpeg.jpg".to_owned()));
+        assert_eq!((names.len(), count), (all - 1, all as u64 - 1));
+        assert_eq!((countries, counts), (vec!["PT".to_owned()], people(1, 2)));
+
+        harness.get_by_label("png.png").click();
+        harness.run_steps(1);
+        harness
+            .get_by_label("png.png")
+            .click_modifiers(egui::Modifiers::COMMAND);
+        harness.run_steps(1);
+        click(&mut harness, "Hidden");
+        assert!(harness.state().selection().is_empty());
+        assert_eq!(
+            shown(harness.state()),
+            (
+                vec!["a/jpeg.jpg".to_owned()],
+                1,
+                vec!["FR".to_owned()],
+                people(1, 0)
+            )
+        );
+
+        harness.get_by_label("jpeg.jpg").click_secondary();
+        harness.run_steps(2);
+        harness.get_by_label("Delete");
+        // the tile menu's Unhide sits below the toolbar's
+        harness
+            .get_all_by_label("Unhide")
+            .max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+            .unwrap()
+            .click();
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Delete").is_none());
+        assert_eq!(hidden_at(&fixture, "a/jpeg.jpg"), None);
+        assert!(harness.state().nav().is_empty());
+        click(&mut harness, "Library");
+        assert_eq!(harness.state().nav().len(), all);
+
+        // the viewer moves on to the next image once its own is hidden
+        let id = open_in_viewer(&mut harness, "jpeg.jpg");
+        let at = harness.state().nav().position(id).unwrap();
+        let next = harness.state().nav().get(at + 1).unwrap().id;
+        harness.key_press(egui::Key::H);
+        harness.run_steps(2);
+        assert_eq!(harness.state().opened(), Some(next));
+        assert!(harness.state().nav().position(id).is_none());
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+
+        let hidden = hidden_at(&fixture, "a/jpeg.jpg");
+        assert!(hidden.is_some());
+        fs::File::options()
+            .write(true)
+            .open(fixture.tree.join("a/jpeg.jpg"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(index(&fixture).stats.changed, 1);
+        assert_eq!(hidden_at(&fixture, "a/jpeg.jpg"), hidden);
+        harness.state_mut().refresh();
+        harness.run_steps(2);
+        assert_eq!(harness.state().nav().len(), all - 1);
+    }
+
+    #[test]
+    fn gui_defect_view_lists_unreadable_files_with_their_error() {
+        let fixture = unindexed();
+        // an AppleDouble header: macOS metadata, not a JPEG
+        let mut apple_double = vec![0, 5, 0x16, 7, 0, 2, 0, 0];
+        apple_double.extend_from_slice(b"Mac OS X        ");
+        apple_double.resize(4096, 0);
+        let name = "2020-04-01_01898.jpg";
+        fs::write(fixture.tree.join("a").join(name), apple_double).unwrap();
+        index(&fixture);
+        let error = {
+            let conn = catalog::open_read_only(&fixture.paths.catalog_db()).unwrap();
+            catalog::images::get_by_path(&conn, &fixture.tree.join("a").join(name))
+                .unwrap()
+                .unwrap()
+                .error
+                .unwrap()
+        };
+
+        let mut harness = face_harness(&fixture, false);
+        assert_eq!(harness.state().nav().len(), A.len() + B.len() + 2);
+        click(&mut harness, "Defect");
+        // the placeholder video is a defect too when ffprobe is on PATH
+        let ours = format!("a/{name}");
+        let defects = file_names(harness.state());
+        assert!(defects.contains(&ours), "{defects:?}");
+        assert!(defects.iter().all(|n| *n == ours || n == "b/clip.mp4"));
+        assert_eq!(harness.state().folders[0].count, defects.len() as u64);
+        open_in_viewer(&mut harness, name);
+        click_info(&mut harness);
+        harness.get_by_label("Index error");
+        harness.get_by_label(&error);
+    }
+
+    /// A delete command that removes every file but `png*`, which it refuses on stderr.
+    fn delete_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("delete.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nfor p; do case \"${p##*/}\" in png*) echo \"refused $p\" >&2; st=1;; *) rm -- \"$p\";; esac; done\nexit ${st:-0}\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// Deletes through `script`, without the startup index run.
+    fn delete_harness(fixture: &Fixture, script: &Path) -> Harness<'static, VitrineApp> {
+        let mut config = config::Config::default();
+        config.delete = config::Delete {
+            mode: config::DeleteMode::Command,
+            command: vec![script.to_str().unwrap().to_owned()],
+        };
+        let mut app = VitrineApp::new(&fixture.paths, std::slice::from_ref(&fixture.tree), &config);
+        app.started = true;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1200.0, 800.0))
+            .build_ui_state(|ui, app: &mut VitrineApp| app.show(ui, None), app);
+        harness.run_steps(2);
+        harness
+    }
+
+    fn status_of(fixture: &Fixture, file: &str) -> Status {
+        let conn = catalog::open_read_only(&fixture.paths.catalog_db()).unwrap();
+        catalog::images::get_by_path(&conn, &fixture.tree.join(file))
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    /// Clicks `label` and steps past the dialog's first frame, which lays it out elsewhere.
+    fn open_confirm(harness: &mut Harness<'_, VitrineApp>, label: &str) {
+        click(harness, label);
+        harness.run_steps(2);
+    }
+
+    /// The confirm dialog's button when the viewer's overlay has one with the same label.
+    fn click_lowest(harness: &mut Harness<'_, VitrineApp>, label: &str) {
+        harness
+            .get_all_by_label(label)
+            .max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+            .unwrap()
+            .click();
+        harness.run_steps(2);
+    }
+
+    #[test]
+    fn gui_delete_asks_first_and_marks_gone_files_missing() {
+        let fixture = fixture();
+        let script = delete_script(&fixture.paths.home_dir);
+        let mut harness = delete_harness(&fixture, &script);
+        let prompt = |n: &str| format!("Run `{}` on {n}?", script.display());
+
+        click(&mut harness, "jpeg.jpg");
+        open_confirm(&mut harness, "Delete (1)");
+        harness.get_by_label(&prompt("1 image"));
+        click(&mut harness, "Cancel");
+        assert!(harness.query_by_label(&prompt("1 image")).is_none());
+        assert!(fixture.tree.join("a/jpeg.jpg").exists());
+        assert_eq!(status_of(&fixture, "a/jpeg.jpg"), Status::Active);
+
+        for name in ["jpeg.jpg", "png.png"] {
+            harness
+                .get_by_label(name)
+                .click_modifiers(egui::Modifiers::COMMAND);
+            harness.run_steps(1);
+        }
+        harness.key_press(egui::Key::Delete);
+        harness.run_steps(4);
+        harness.get_by_label(&prompt("2 images"));
+        click(&mut harness, "Delete");
+        step_until(&mut harness, |app| app.deleting.is_none());
+        harness.run_steps(2);
+
+        assert!(!fixture.tree.join("a/jpeg.jpg").exists());
+        assert!(fixture.tree.join("a/png.png").exists());
+        assert_eq!(status_of(&fixture, "a/jpeg.jpg"), Status::Missing);
+        assert_eq!(status_of(&fixture, "a/png.png"), Status::Active);
+        let names = file_names(harness.state());
+        assert!(!names.contains(&"a/jpeg.jpg".to_owned()));
+        assert!(names.contains(&"a/png.png".to_owned()));
+        let png = fixture.tree.join("a/png.png");
+        harness.get_by_label_contains(&format!("1 deleted, 1 failed: refused {}", png.display()));
+
+        click(&mut harness, "gif.gif");
+        open_confirm(&mut harness, "Delete (1)");
+        let app = harness.state_mut();
+        let nav = app.nav.clone();
+        app.selection.select_all(&nav);
+        click(&mut harness, "Delete");
+        step_until(&mut harness, |app| app.deleting.is_none());
+        harness.run_steps(2);
+        assert_eq!(status_of(&fixture, "a/gif.gif"), Status::Missing);
+        assert_eq!(status_of(&fixture, "a/tiff.tif"), Status::Active);
+        assert!(harness.state().status().contains("  |  1 deleted"));
+        assert!(!harness.state().status().contains("failed"));
+    }
+
+    #[test]
+    fn gui_rescan_and_hide_wait_for_a_running_delete() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = fixture();
+        let script = fixture.paths.home_dir.join("slow.sh");
+        fs::write(&script, "#!/bin/sh\nsleep 1\nrm -- \"$@\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut harness = delete_harness(&fixture, &script);
+
+        click(&mut harness, "jpeg.jpg");
+        open_confirm(&mut harness, "Delete (1)");
+        click(&mut harness, "Delete");
+        assert!(harness.state().deleting.is_some());
+        for label in ["Rescan", "Hide", "Delete (1)"] {
+            let button = harness.get_by_label(label);
+            assert!(button.accesskit_node().is_disabled(), "{label}");
+        }
+        let ctx = harness.ctx.clone();
+        harness.state_mut().rescan(&ctx);
+        assert!(!harness.state().is_indexing());
+
+        step_until(&mut harness, |app| app.deleting.is_none());
+        harness.run_steps(2);
+        assert_eq!(status_of(&fixture, "a/jpeg.jpg"), Status::Missing);
+        assert!(
+            !harness
+                .get_by_label("Rescan")
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
+
+    #[test]
+    fn gui_delete_from_the_viewer_moves_on() {
+        let fixture = fixture();
+        let script = delete_script(&fixture.paths.home_dir);
+        let mut harness = delete_harness(&fixture, &script);
+        let prompt = format!("Run `{}` on 1 image?", script.display());
+
+        let id = open_in_viewer(&mut harness, "gif.gif");
+        let at = harness.state().nav().position(id).unwrap();
+        let next = harness.state().nav().get(at + 1).unwrap().id;
+        harness.key_press(egui::Key::Delete);
+        harness.run_steps(4);
+        harness.get_by_label(&prompt);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.query_by_label(&prompt).is_none());
+        assert_eq!(harness.state().opened(), Some(id));
+
+        open_confirm(&mut harness, "Delete");
+        harness.get_by_label(&prompt);
+        click_lowest(&mut harness, "Delete");
+        step_until(&mut harness, |app| app.deleting.is_none());
+        harness.run_steps(2);
+        assert_eq!(status_of(&fixture, "a/gif.gif"), Status::Missing);
+        assert_eq!(harness.state().opened(), Some(next));
+        assert!(harness.state().nav().position(id).is_none());
+    }
+
     #[test]
     fn points_filter_drops_the_area_and_unused_face_settings() {
         let area = filter::Area {
@@ -3377,6 +4023,7 @@ mod tests {
             east: -9.0,
         };
         let filter = filter::Filter {
+            view: View::Library,
             model: Some(ModelId(1)),
             min_score: 0.5,
             min_face_size: 40,

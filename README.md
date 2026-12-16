@@ -2,7 +2,7 @@
 
 My photos land in a dated folder tree via [shelf](https://github.com/franzos/shelf), which moves and deduplicates them but doesn't help me look at them. vitrine is a local viewer over that tree: folders on the left, thumbnails in the middle, a single image on Enter. On top of that it filters by place ("everything from Lisbon", "what haven't I placed yet") and, optionally, by face ("photos with these two people").
 
-vitrine never touches image files. It keeps a catalog database, a thumbnail cache and a place-name database, nothing else. Apart from `geo fetch` and `faces fetch`, it doesn't use the network.
+vitrine never modifies image files, and deletes them only when you ask. It keeps a catalog database, a thumbnail cache and a place-name database, nothing else. Apart from `geo fetch` and `faces fetch`, it doesn't use the network.
 
 - Images: JPEG, PNG, WebP, GIF (first frame), TIFF, HEIC, AVIF, JXL, and RAW (DNG, Nikon, Sony, Panasonic, Olympus, Fujifilm) via the embedded preview.
 - Videos get a thumbnail, a duration badge and their capture date; Enter in the viewer opens them in the configured player. This needs `ffmpeg` and `ffprobe` on `PATH`; without them, videos show as placeholders. Faces and locations don't apply to videos.
@@ -42,8 +42,25 @@ The GUI indexes in the background on start and on "Rescan". Only one indexer run
 | Escape | back to the grid |
 | `0` / `1` | fit / 100% |
 | `O` | open the current set in the external viewer |
+| `H`, in the viewer | hide the image, or unhide it in the Hidden view |
+| Delete | delete the selection, else the current image, after asking |
+| Ctrl `+` / `-` / `0`, Ctrl-scroll | bigger / smaller / default thumbnails |
 
 The viewer can also reveal the image in the file manager.
+
+The slider at the bottom right sets the thumbnail size, from 96 to 384 px. The size and the window size are kept across restarts in `$XDG_DATA_HOME/vitrine/app.ron`.
+
+### Hide, delete, defects
+
+The filter bar starts with three views; the other filters apply inside each:
+
+- **Library**: everything that isn't hidden.
+- **Hidden**: images you hid. Hidden images don't show in the grid, the map, folder and place counts, events or people counts. A face still counts if another, visible copy of the same photo carries it.
+- **Defect**: files the indexer couldn't read (hash, metadata or thumbnail failed). The info panel shows the error. A common case is macOS AppleDouble files (`._IMG_1234.jpg`, 4 KB of Finder metadata) that a copy picked up as photos.
+
+Hide and Delete act on the selection, else the current image, from the toolbar, the tile's right-click menu or the viewer. Hide is a flag in the catalog: the file stays where it is, and Unhide brings it back. It survives moves, but not new content at the same path.
+
+Delete always asks first. By default it moves the files to the trash (the freedesktop one, so the file manager can restore them); `[delete]` in the config can run a command instead. Afterwards vitrine checks each file on disk: the ones that are gone are marked missing, the rest stay and the status line says why ("2 deleted, 1 failed: ...").
 
 Rerunning the index over an unchanged tree is quick. Moved files keep their thumbnails and faces. Files that disappear are marked missing, not deleted, so an unmounted disk doesn't wipe the names you gave people.
 
@@ -69,6 +86,10 @@ event_gap_hours = 6         # max gap between two capture times in one event
 [viewer]
 external = ["oculante"]     # image paths are appended
 player = ["xdg-open"]       # the video path is appended
+
+[delete]
+mode = "trash"              # or "command"
+command = []                # with mode = "command": image paths are appended
 ```
 
 The catalog, the models and `geo.db` live in `$XDG_DATA_HOME/vitrine/`, thumbnails in `$XDG_CACHE_HOME/vitrine/thumbs.db`. The thumbnail cache is safe to delete; it's rebuilt on demand.
@@ -111,7 +132,7 @@ Place data is from [GeoNames](https://www.geonames.org/), licensed [CC BY 4.0](h
 
 **By hand:** in the viewer, the bar at the bottom shows the image's place, marked "(exif)" or "(manual)". Edit searches by name, including alternate names ("Lisboa", "München" and "Munich" all work), and lists recently used places. In the grid, "Set location" applies a place to the selection, or to the image under the cursor.
 
-**Events:** after you set a place, vitrine finds the photos taken around the same time (no more than `event_gap_hours` apart, across all folders) and offers to apply the place to those that have none yet. Show lets you check them first. Photos without an EXIF capture time fall back to a `YYYY-MM-DD` file name prefix, as shelf writes it, and group by day. Nothing changes without your confirmation, and photos that already have a place are left alone.
+**Events:** after you set a place, vitrine finds the photos taken around the same time (no more than `event_gap_hours` apart, across all folders) and offers to apply the place to those that have none yet. Show event lets you check them first. Photos without an EXIF capture time fall back to a `YYYY-MM-DD` file name prefix, as shelf writes it, and group by day. Nothing changes without your confirmation, and photos that already have a place are left alone.
 
 Manual always wins: an index run never replaces a place you set, and clearing a place keeps the EXIF position from coming back. Deleting `geo.db` loses the search, not your tags. Locations are never written back to the files.
 
@@ -139,6 +160,16 @@ command = ["vitrine", "index"]
 ```
 
 vitrine doesn't read shelf's database; it walks the configured roots again.
+
+Deleting a file behind shelf's back leaves a placement row for a file that's gone, and `shelf verify` reports it. `shelf retire` deletes the file, drops the row and keeps shelf from placing that photo again on the next run. To delete through it from vitrine:
+
+```toml
+[delete]
+mode = "command"
+command = ["shelf", "retire", "photos", "--"]
+```
+
+`photos` is the shelf profile. The source file is left alone.
 
 ## Building
 

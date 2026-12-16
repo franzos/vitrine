@@ -1,7 +1,9 @@
 mod app;
 mod basemap;
 mod cache;
+mod confirm;
 mod crops;
+mod deleting;
 mod filter_bar;
 mod grid;
 mod indexing;

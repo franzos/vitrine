@@ -7,6 +7,7 @@ pub mod images;
 pub mod people;
 pub mod runs;
 mod schema;
+pub mod view;
 
 use std::path::Path;
 
@@ -76,7 +77,7 @@ mod tests {
         let version: i64 = again
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
     }
 
     #[test]

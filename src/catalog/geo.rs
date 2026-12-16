@@ -6,6 +6,7 @@ use rusqlite::types::{FromSql, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, Transaction, params};
 
 use super::images::{ImageId, id_array, prefix_range};
+use super::view::View;
 use crate::db::{Result, Sha256, path_str};
 use crate::geo::Place;
 use crate::geo::events::{Item, When};
@@ -304,27 +305,29 @@ pub fn summarize(conn: &Connection, shas: &[Sha256]) -> Result<LocationSummary> 
     })?)
 }
 
-/// Places set by hand, most recently used first.
-pub fn recent(conn: &Connection) -> Result<Vec<Place>> {
-    let mut stmt = conn.prepare(
+/// Places set by hand on content in `view`, most recently used first.
+pub fn recent(conn: &Connection, view: View) -> Result<Vec<Place>> {
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.geoname_id, p.name, p.region_code, p.region, p.country_code, p.country,
                 p.lat, p.lon
          FROM locations l JOIN places p ON p.geoname_id = l.place_id
-         WHERE l.source = 'manual'
+         WHERE l.source = 'manual' AND {}
          GROUP BY l.place_id
          ORDER BY max(l.set_at) DESC, l.place_id DESC
          LIMIT ?1",
-    )?;
+        view.has_image("l.sha256")
+    ))?;
     let rows = stmt.query_map([RECENT], |row| place_from(row, 0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Active hashed images with a capture time or a dated file name; videos never get a location.
-pub fn event_items(conn: &Connection) -> Result<Vec<Item>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, taken_at, path FROM images
-         WHERE status = 'active' AND kind = 'image' AND sha256 IS NOT NULL",
-    )?;
+/// Hashed images in `view` with a capture time or a dated file name; videos never get a location.
+pub fn event_items(conn: &Connection, view: View) -> Result<Vec<Item>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT i.id, i.taken_at, i.path FROM images i
+         WHERE {} AND i.kind = 'image' AND i.sha256 IS NOT NULL",
+        view.sql()
+    ))?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -344,42 +347,49 @@ pub fn event_items(conn: &Connection) -> Result<Vec<Item>> {
     Ok(out)
 }
 
-/// Distinct image content of `ids` with no location; a "no location" marker counts as located.
-pub fn unlocated(conn: &Connection, ids: &[ImageId]) -> Result<Vec<Sha256>> {
-    let mut stmt = conn.prepare(
+/// Distinct image content of `ids` in `view` with no location; a "no location" marker counts as located.
+pub fn unlocated(conn: &Connection, ids: &[ImageId], view: View) -> Result<Vec<Sha256>> {
+    let mut stmt = conn.prepare(&format!(
         "SELECT DISTINCT i.sha256 FROM json_each(?1) j JOIN images i ON i.id = j.value
-         WHERE i.sha256 IS NOT NULL AND i.kind = 'image'
+         WHERE {} AND i.sha256 IS NOT NULL AND i.kind = 'image'
            AND NOT EXISTS (SELECT 1 FROM locations l WHERE l.sha256 = i.sha256)
          ORDER BY i.sha256",
-    )?;
+        view.sql()
+    ))?;
     let rows = stmt.query_map([id_array(ids)], |row| row.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// `(country_code, country, images)` for countries with located active images, by name.
-pub fn countries(conn: &Connection) -> Result<Vec<(String, String, u64)>> {
-    let mut stmt = conn.prepare(
+/// `(country_code, country, images)` for countries with located images in `view`, by name.
+pub fn countries(conn: &Connection, view: View) -> Result<Vec<(String, String, u64)>> {
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.country_code, max(p.country), count(*) FROM images i
          JOIN locations l ON l.sha256 = i.sha256
          JOIN places p ON p.geoname_id = l.place_id
-         WHERE i.status = 'active' AND i.kind = 'image'
+         WHERE {} AND i.kind = 'image'
          GROUP BY p.country_code
          ORDER BY 2, 1",
-    )?;
+        view.sql()
+    ))?;
     let rows = stmt.query_map([], counted)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// `(region_code, region, images)` within `country_code`, by name; a region name may be empty.
-pub fn regions(conn: &Connection, country_code: &str) -> Result<Vec<(String, String, u64)>> {
-    let mut stmt = conn.prepare(
+pub fn regions(
+    conn: &Connection,
+    country_code: &str,
+    view: View,
+) -> Result<Vec<(String, String, u64)>> {
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.region_code, max(p.region), count(*) FROM images i
          JOIN locations l ON l.sha256 = i.sha256
          JOIN places p ON p.geoname_id = l.place_id
-         WHERE i.status = 'active' AND i.kind = 'image' AND p.country_code = ?1
+         WHERE {} AND i.kind = 'image' AND p.country_code = ?1
          GROUP BY p.region_code
          ORDER BY 2, 1",
-    )?;
+        view.sql()
+    ))?;
     let rows = stmt.query_map([country_code], counted)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -389,16 +399,18 @@ pub fn cities(
     conn: &Connection,
     country_code: &str,
     region_code: &str,
+    view: View,
 ) -> Result<Vec<(i64, String, u64)>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.geoname_id, p.name, count(*) FROM images i
          JOIN locations l ON l.sha256 = i.sha256
          JOIN places p ON p.geoname_id = l.place_id
-         WHERE i.status = 'active' AND i.kind = 'image'
+         WHERE {} AND i.kind = 'image'
            AND p.country_code = ?1 AND p.region_code = ?2
          GROUP BY p.geoname_id
          ORDER BY 2, 1",
-    )?;
+        view.sql()
+    ))?;
     let rows = stmt.query_map([country_code, region_code], counted)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -651,11 +663,16 @@ pub(crate) mod tests {
             set_manual(tx, &[1; 32], &lisbon, 10)?;
             set_manual(tx, &[2; 32], &place(8, "Sintra"), 20)
         });
+        image(&conn, "/p/1.jpg", [1; 32]);
+        image(&conn, "/p/2.jpg", [2; 32]);
         let got = location_of(&conn, &[1; 32]).unwrap().unwrap();
         assert_eq!(got.place, Some(lisbon.clone()));
         let sintra = location_of(&conn, &[2; 32]).unwrap().unwrap();
         assert_eq!(sintra.place.unwrap().coords, None);
-        assert_eq!(recent(&conn).unwrap(), [place(8, "Sintra"), lisbon]);
+        assert_eq!(
+            recent(&conn, View::Library).unwrap(),
+            [place(8, "Sintra"), lisbon]
+        );
     }
 
     #[test]
@@ -719,6 +736,9 @@ pub(crate) mod tests {
     #[test]
     fn recent_orders_by_last_manual_use() {
         let (_dir, mut conn) = temp();
+        for i in 1..20 {
+            image(&conn, &format!("/p/{i}.jpg"), [i; 32]);
+        }
         edit(&mut conn, |tx| {
             set_manual(tx, &[1; 32], &place(1, "A"), 10)?;
             set_manual(tx, &[2; 32], &place(2, "B"), 30)?;
@@ -728,7 +748,11 @@ pub(crate) mod tests {
             clear(tx, &[6; 32], 60)
         });
         let ids = |conn: &Connection| -> Vec<i64> {
-            recent(conn).unwrap().iter().map(|p| p.geoname_id).collect()
+            recent(conn, View::Library)
+                .unwrap()
+                .iter()
+                .map(|p| p.geoname_id)
+                .collect()
         };
         assert_eq!(ids(&conn), [3, 1, 2]);
 
@@ -757,6 +781,7 @@ pub(crate) mod tests {
                 taken_at,
                 duration_ms: None,
                 codec: None,
+                error: None,
             },
         )
         .unwrap()
@@ -805,7 +830,7 @@ pub(crate) mod tests {
         );
         images::set_status(&conn, gone, Status::Missing).unwrap();
 
-        let mut got = event_items(&conn).unwrap();
+        let mut got = event_items(&conn, View::Library).unwrap();
         got.sort_by_key(|item| item.id);
         let may_7 = When::of(None, "2020-05-07").unwrap();
         assert_eq!(
@@ -851,7 +876,7 @@ pub(crate) mod tests {
             Some("2024-05-02T10:00:00"),
             Kind::Image,
         );
-        let items = event_items(&conn).unwrap();
+        let items = event_items(&conn, View::Library).unwrap();
         assert_eq!(events_of(&items, 6 * 3600, &[a]), [a, b]);
     }
 
@@ -873,8 +898,11 @@ pub(crate) mod tests {
             set_manual(tx, &[4; 32], &place(1, "A"), 10)?;
             clear(tx, &[5; 32], 10)
         });
-        assert_eq!(unlocated(&conn, &ids).unwrap(), [[1; 32], [2; 32]]);
-        assert!(unlocated(&conn, &[]).unwrap().is_empty());
+        assert_eq!(
+            unlocated(&conn, &ids, View::Library).unwrap(),
+            [[1; 32], [2; 32]]
+        );
+        assert!(unlocated(&conn, &[], View::Library).unwrap().is_empty());
     }
 
     #[test]
@@ -956,11 +984,11 @@ pub(crate) mod tests {
         let s = str::to_owned;
 
         assert_eq!(
-            countries(&conn).unwrap(),
+            countries(&conn, View::Library).unwrap(),
             [(s("FR"), s("France"), 1), (s("PT"), s("Portugal"), 5)]
         );
         assert_eq!(
-            regions(&conn, "PT").unwrap(),
+            regions(&conn, "PT", View::Library).unwrap(),
             [
                 (s("99"), s(""), 1),
                 (s("14"), s("Lisbon"), 3),
@@ -968,14 +996,14 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(
-            regions(&conn, "FR").unwrap(),
+            regions(&conn, "FR", View::Library).unwrap(),
             [(s("11"), s("Ile-de-France"), 1)]
         );
         assert_eq!(
-            cities(&conn, "PT", "14").unwrap(),
+            cities(&conn, "PT", "14", View::Library).unwrap(),
             [(1, s("Lisbon"), 2), (2, s("Sintra"), 1)]
         );
-        assert!(cities(&conn, "FR", "14").unwrap().is_empty());
-        assert!(regions(&conn, "CH").unwrap().is_empty());
+        assert!(cities(&conn, "FR", "14", View::Library).unwrap().is_empty());
+        assert!(regions(&conn, "CH", View::Library).unwrap().is_empty());
     }
 }

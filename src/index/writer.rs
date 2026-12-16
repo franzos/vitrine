@@ -284,14 +284,14 @@ fn apply_stored(
     if !stored.thumbs.is_empty() {
         stats.thumbnailed += 1;
     }
-    if let Some(error) = stored.error {
+    if let Some(error) = &stored.error {
         failures.push(Failure {
             path: stored.path.clone(),
             error: error.clone(),
         });
         events.push(IndexEvent::Failed {
             path: stored.path.clone(),
-            error,
+            error: error.clone(),
         });
     }
     if stored.existing.is_none()
@@ -300,7 +300,14 @@ fn apply_stored(
             .into_iter()
             .find(|(id, _)| !claimed.contains(id))
     {
-        images::relink(conn, id, &stored.path, stored.size, stored.mtime_ns)?;
+        images::relink(
+            conn,
+            id,
+            &stored.path,
+            stored.size,
+            stored.mtime_ns,
+            stored.error.as_deref(),
+        )?;
         claimed.insert(id);
         stats.moved += 1;
         events.push(IndexEvent::Moved {
@@ -329,6 +336,7 @@ fn apply_stored(
             taken_at: taken_at.as_deref(),
             duration_ms: stored.meta.duration_ms,
             codec: stored.meta.codec.as_deref(),
+            error: stored.error.as_deref(),
         },
     )?;
     let path = stored.path;

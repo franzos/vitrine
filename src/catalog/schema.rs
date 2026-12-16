@@ -18,6 +18,8 @@
 //! - `locations`: one per content. `exif` rows come from indexing and never replace a row; `manual` rows win. A null `place_id` is a manual "no location" marker.
 //! - `locations.set_at`: milliseconds since the Unix epoch.
 //! - `images.duration_ms`, `images.codec`: video duration and codec name; null for images.
+//! - `images.hidden_at`: milliseconds since the Unix epoch; null when visible. Kept while the content at the path is unchanged.
+//! - `images.error`: why hashing, metadata or thumbnail generation failed on the last index of the file; null when it succeeded.
 
 use rusqlite_migration::{M, Migrations};
 
@@ -171,6 +173,15 @@ ALTER TABLE images ADD COLUMN duration_ms INTEGER;
 ALTER TABLE images ADD COLUMN codec TEXT;
 ";
 
+// header failures from before errors were recorded get re-read once
+const M0011_CURATION: &str = r"
+ALTER TABLE images ADD COLUMN hidden_at INTEGER;
+ALTER TABLE images ADD COLUMN error TEXT;
+
+UPDATE images SET mtime_ns = -1
+WHERE kind = 'image' AND status = 'active' AND sha256 IS NOT NULL AND width IS NULL;
+";
+
 pub(crate) fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(M0001_INITIAL),
@@ -183,6 +194,7 @@ pub(crate) fn migrations() -> Migrations<'static> {
         M::up(M0008_GEO),
         M::up(M0009_PLACE_COORDS),
         M::up(M0010_VIDEO_META),
+        M::up(M0011_CURATION),
     ])
 }
 
@@ -239,6 +251,10 @@ mod tests {
                 "M0010_VIDEO_META",
                 "13d87a42e61ee7e329ff927efa4593ab4655c7b318131b6bf9963a78c19e7279",
             ),
+            (
+                "M0011_CURATION",
+                "5a5c84f73d23e4d7c4daa57157081d9186a49b351e9be279f46ed7964e80da7b",
+            ),
         ];
         let sources: &[(&str, &str)] = &[
             ("M0001_INITIAL", M0001_INITIAL),
@@ -251,6 +267,7 @@ mod tests {
             ("M0008_GEO", M0008_GEO),
             ("M0009_PLACE_COORDS", M0009_PLACE_COORDS),
             ("M0010_VIDEO_META", M0010_VIDEO_META),
+            ("M0011_CURATION", M0011_CURATION),
         ];
         assert_eq!(
             sources.len(),

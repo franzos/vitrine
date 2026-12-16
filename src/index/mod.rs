@@ -1115,7 +1115,7 @@ mod tests {
         let conn = catalog::open(&paths.catalog_db()).unwrap();
         assert_eq!(runs::last(&conn).unwrap().unwrap().stats, summary.stats);
         assert_eq!(
-            crate::catalog::people::list(&conn, model(&paths))
+            crate::catalog::people::list(&conn, model(&paths), crate::catalog::view::View::Library)
                 .unwrap()
                 .iter()
                 .map(|p| p.faces)
@@ -1348,6 +1348,7 @@ mod tests {
                 taken_at: None,
                 duration_ms: None,
                 codec: None,
+                error: None,
             },
         )
         .unwrap();

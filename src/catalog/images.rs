@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::types::{FromSql, FromSqlResult, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, ToSql, params};
 
+use super::view::View;
 use crate::db::{Result, Sha256, path_str};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,6 +35,7 @@ pub struct NewImage<'a> {
     pub taken_at: Option<&'a str>,
     pub duration_ms: Option<u64>,
     pub codec: Option<&'a str>,
+    pub error: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,8 @@ pub struct Image {
     pub taken_at: Option<String>,
     pub duration_ms: Option<u64>,
     pub codec: Option<String>,
+    pub hidden_at: Option<i64>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,8 +64,8 @@ pub struct Counts {
     pub unhashed: u64,
 }
 
-const COLUMNS: &str =
-    "id, path, size, mtime_ns, sha256, kind, status, width, height, taken_at, duration_ms, codec";
+const COLUMNS: &str = "id, path, size, mtime_ns, sha256, kind, status, width, height, taken_at, \
+                       duration_ms, codec, hidden_at, error";
 
 fn from_row(row: &Row<'_>) -> rusqlite::Result<Image> {
     Ok(Image {
@@ -77,19 +81,23 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Image> {
         taken_at: row.get(9)?,
         duration_ms: row.get(10)?,
         codec: row.get(11)?,
+        hidden_at: row.get(12)?,
+        error: row.get(13)?,
     })
 }
 
+/// Keeps `hidden_at` only while the content at the path is unchanged.
 pub fn upsert(conn: &Connection, image: &NewImage<'_>) -> Result<ImageId> {
     let id = conn.query_row(
         "INSERT INTO images (path, size, mtime_ns, sha256, kind, status, width, height, taken_at,
-                             duration_ms, codec)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?8, ?9, ?10)
+                             duration_ms, codec, error)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT (path) DO UPDATE SET
              size = excluded.size, mtime_ns = excluded.mtime_ns, sha256 = excluded.sha256,
              kind = excluded.kind, status = 'active', width = excluded.width,
              height = excluded.height, taken_at = excluded.taken_at,
-             duration_ms = excluded.duration_ms, codec = excluded.codec
+             duration_ms = excluded.duration_ms, codec = excluded.codec, error = excluded.error,
+             hidden_at = CASE WHEN images.sha256 IS excluded.sha256 THEN images.hidden_at END
          RETURNING id",
         params![
             path_str(image.path)?,
@@ -102,6 +110,7 @@ pub fn upsert(conn: &Connection, image: &NewImage<'_>) -> Result<ImageId> {
             image.taken_at,
             image.duration_ms,
             image.codec,
+            image.error,
         ],
         |row| row.get(0),
     )?;
@@ -136,6 +145,22 @@ pub fn set_status(conn: &Connection, id: ImageId, status: Status) -> Result<()> 
     Ok(())
 }
 
+/// `hidden_at` in milliseconds since the Unix epoch; `None` unhides. The count of rows changed.
+pub fn set_hidden(conn: &Connection, ids: &[ImageId], hidden_at: Option<i64>) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE images SET hidden_at = ?2 WHERE id IN (SELECT value FROM json_each(?1))",
+        params![id_array(ids), hidden_at],
+    )?)
+}
+
+/// The count of rows changed.
+pub fn set_status_many(conn: &Connection, ids: &[ImageId], status: Status) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE images SET status = ?2 WHERE id IN (SELECT value FROM json_each(?1))",
+        params![id_array(ids), status],
+    )?)
+}
+
 pub fn set_taken_at(conn: &Connection, id: ImageId, taken_at: &str) -> Result<()> {
     conn.execute(
         "UPDATE images SET taken_at = ?2 WHERE id = ?1",
@@ -157,10 +182,18 @@ pub fn undated(conn: &Connection) -> Result<Vec<(ImageId, PathBuf)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-pub fn relink(conn: &Connection, id: ImageId, path: &Path, size: u64, mtime_ns: i64) -> Result<()> {
+pub fn relink(
+    conn: &Connection,
+    id: ImageId,
+    path: &Path,
+    size: u64,
+    mtime_ns: i64,
+    error: Option<&str>,
+) -> Result<()> {
     conn.execute(
-        "UPDATE images SET path = ?2, size = ?3, mtime_ns = ?4, status = 'active' WHERE id = ?1",
-        params![id.0, path_str(path)?, size, mtime_ns],
+        "UPDATE images SET path = ?2, size = ?3, mtime_ns = ?4, status = 'active', error = ?5
+         WHERE id = ?1",
+        params![id.0, path_str(path)?, size, mtime_ns, error],
     )?;
     Ok(())
 }
@@ -194,22 +227,24 @@ pub struct Entry {
 /// Grid order over `images i`: capture time, then path; undated content last.
 pub(crate) const ENTRY_ORDER: &str = "i.taken_at IS NULL, i.taken_at, i.path";
 
-pub fn entries_under(conn: &Connection, folder: &Path) -> Result<Vec<Entry>> {
+pub fn entries_under(conn: &Connection, folder: &Path, view: View) -> Result<Vec<Entry>> {
     let (lower, upper) = prefix_range(path_str(folder)?);
     let mut stmt = conn.prepare(&format!(
         "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms FROM images i
-         WHERE i.path >= ?1 AND i.path < ?2 AND i.status = 'active' ORDER BY {ENTRY_ORDER}"
+         WHERE i.path >= ?1 AND i.path < ?2 AND {} ORDER BY {ENTRY_ORDER}",
+        view.sql()
     ))?;
     let rows = stmt.query_map([lower, upper], entry_from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Active rows among `ids`, in [`ENTRY_ORDER`].
-pub fn entries_by_id(conn: &Connection, ids: &[ImageId]) -> Result<Vec<Entry>> {
+/// Rows among `ids` in `view`, in [`ENTRY_ORDER`].
+pub fn entries_by_id(conn: &Connection, ids: &[ImageId], view: View) -> Result<Vec<Entry>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms
          FROM json_each(?1) j JOIN images i ON i.id = j.value
-         WHERE i.status = 'active' ORDER BY {ENTRY_ORDER}"
+         WHERE {} ORDER BY {ENTRY_ORDER}",
+        view.sql()
     ))?;
     let rows = stmt.query_map([id_array(ids)], entry_from_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -243,12 +278,18 @@ pub(crate) fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 
-/// Counts only direct children per folder; folders without active rows are absent.
-pub fn folder_counts_under(conn: &Connection, folder: &Path) -> Result<Vec<(PathBuf, u64)>> {
+/// Counts only direct children per folder; folders without rows in `view` are absent.
+pub fn folder_counts_under(
+    conn: &Connection,
+    folder: &Path,
+    view: View,
+) -> Result<Vec<(PathBuf, u64)>> {
     let (lower, upper) = prefix_range(path_str(folder)?);
     // range scan on the path index; grouping by parent in SQL costs string functions per row
-    let mut stmt = conn
-        .prepare("SELECT path FROM images WHERE path >= ?1 AND path < ?2 AND status = 'active'")?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT i.path FROM images i WHERE i.path >= ?1 AND i.path < ?2 AND {}",
+        view.sql()
+    ))?;
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut rows = stmt.query([lower, upper])?;
     while let Some(row) = rows.next()? {
@@ -360,6 +401,7 @@ mod tests {
             taken_at: None,
             duration_ms: None,
             codec: None,
+            error: None,
         }
     }
 
@@ -395,9 +437,35 @@ mod tests {
                 taken_at: Some("2024-05-01T10:11:12".to_owned()),
                 duration_ms: None,
                 codec: None,
+                hidden_at: None,
+                error: None,
             }
         );
         assert!(get_by_path(&conn, Path::new("/p/b.jpg")).unwrap().is_none());
+    }
+
+    #[test]
+    fn upsert_replaces_error_and_keeps_hidden_only_for_the_same_content() {
+        let (_dir, conn) = temp();
+        let mut img = new("/p/a.jpg");
+        img.sha256 = Some([1; 32]);
+        img.error = Some("bad header");
+        let id = upsert(&conn, &img).unwrap();
+        assert_eq!(
+            get(&conn, id).unwrap().unwrap().error.as_deref(),
+            Some("bad header")
+        );
+        conn.execute("UPDATE images SET hidden_at = 5 WHERE id = ?1", [id.0])
+            .unwrap();
+
+        img.error = None;
+        upsert(&conn, &img).unwrap();
+        let got = get(&conn, id).unwrap().unwrap();
+        assert_eq!((got.hidden_at, got.error), (Some(5), None));
+
+        img.sha256 = Some([2; 32]);
+        upsert(&conn, &img).unwrap();
+        assert_eq!(get(&conn, id).unwrap().unwrap().hidden_at, None);
     }
 
     #[test]
@@ -412,10 +480,10 @@ mod tests {
         let got = get(&conn, id).unwrap().unwrap();
         assert_eq!(got.duration_ms, Some(83_250));
         assert_eq!(got.codec.as_deref(), Some("h264"));
-        let entries = entries_under(&conn, Path::new("/p")).unwrap();
+        let entries = entries_under(&conn, Path::new("/p"), View::Library).unwrap();
         assert_eq!(entries[0].duration_ms, Some(83_250));
         assert_eq!(
-            entries_by_id(&conn, &[id]).unwrap()[0].duration_ms,
+            entries_by_id(&conn, &[id], View::Library).unwrap()[0].duration_ms,
             Some(83_250)
         );
 
@@ -424,6 +492,32 @@ mod tests {
         upsert(&conn, &video).unwrap();
         let got = get(&conn, id).unwrap().unwrap();
         assert_eq!((got.duration_ms, got.codec), (None, None));
+    }
+
+    #[test]
+    fn set_hidden_and_status_many_touch_only_the_given_rows() {
+        let (_dir, conn) = temp();
+        let ids: Vec<ImageId> = ["/p/a.jpg", "/p/b.jpg", "/p/c.jpg"]
+            .into_iter()
+            .map(|p| upsert(&conn, &new(p)).unwrap())
+            .collect();
+        let hidden = |id| get(&conn, id).unwrap().unwrap().hidden_at;
+        assert_eq!(set_hidden(&conn, &ids[..2], Some(7)).unwrap(), 2);
+        assert_eq!(
+            ids.iter().map(|&id| hidden(id)).collect::<Vec<_>>(),
+            [Some(7), Some(7), None]
+        );
+        assert_eq!(set_hidden(&conn, &ids[1..2], None).unwrap(), 1);
+        assert_eq!((hidden(ids[0]), hidden(ids[1])), (Some(7), None));
+        assert_eq!(set_hidden(&conn, &[], Some(1)).unwrap(), 0);
+
+        assert_eq!(
+            set_status_many(&conn, &[ids[0], ids[2]], Status::Missing).unwrap(),
+            2
+        );
+        assert_eq!(paths(&missing(&conn).unwrap()), ["/p/a.jpg", "/p/c.jpg"]);
+        assert_eq!(set_status_many(&conn, &ids, Status::Active).unwrap(), 3);
+        assert!(missing(&conn).unwrap().is_empty());
     }
 
     #[test]
@@ -458,7 +552,17 @@ mod tests {
         set_status(&conn, id, Status::Missing).unwrap();
         assert_eq!(paths(&missing(&conn).unwrap()), ["/p/a.jpg"]);
 
-        relink(&conn, id, Path::new("/q/a.jpg"), 101, 5).unwrap();
+        conn.execute("UPDATE images SET hidden_at = 5 WHERE id = ?1", [id.0])
+            .unwrap();
+        relink(
+            &conn,
+            id,
+            Path::new("/q/a.jpg"),
+            101,
+            5,
+            Some("thumbnail: bad"),
+        )
+        .unwrap();
         assert!(get_by_path(&conn, Path::new("/p/a.jpg")).unwrap().is_none());
         let got = get_by_path(&conn, Path::new("/q/a.jpg")).unwrap().unwrap();
         assert_eq!(
@@ -468,6 +572,10 @@ mod tests {
         assert_eq!(got.sha256, Some([3; 32]));
         assert_eq!(got.width, Some(10));
         assert_eq!(got.taken_at.as_deref(), Some("2024-05-01T10:11:12"));
+        assert_eq!(
+            (got.hidden_at, got.error.as_deref()),
+            (Some(5), Some("thumbnail: bad"))
+        );
         assert!(missing(&conn).unwrap().is_empty());
     }
 
@@ -511,7 +619,7 @@ mod tests {
                 set_status(&conn, id, Status::Missing).unwrap();
             }
         }
-        let entries = entries_under(&conn, Path::new("/p")).unwrap();
+        let entries = entries_under(&conn, Path::new("/p"), View::Library).unwrap();
         let got: Vec<_> = entries.iter().map(|e| e.path.to_str().unwrap()).collect();
         assert_eq!(
             got,
@@ -524,7 +632,7 @@ mod tests {
         );
         assert_eq!(entries[2].kind, Kind::Video);
         assert_eq!(
-            folder_counts_under(&conn, Path::new("/p")).unwrap(),
+            folder_counts_under(&conn, Path::new("/p"), View::Library).unwrap(),
             [
                 (PathBuf::from("/p"), 1),
                 (PathBuf::from("/p/2024"), 1),
@@ -541,11 +649,16 @@ mod tests {
             .map(|path| upsert(&conn, &new(path)).unwrap())
             .collect();
         set_status(&conn, ids[2], Status::Missing).unwrap();
-        let entries = entries_by_id(&conn, &[ids[0], ids[1], ids[2], ImageId(999)]).unwrap();
+        let entries = entries_by_id(
+            &conn,
+            &[ids[0], ids[1], ids[2], ImageId(999)],
+            View::Library,
+        )
+        .unwrap();
         let got: Vec<_> = entries.iter().map(|e| e.path.to_str().unwrap()).collect();
         assert_eq!(got, ["/p/z.jpg", "/q/b.jpg"]);
         assert_eq!(entries[0].id, ids[1]);
-        assert!(entries_by_id(&conn, &[]).unwrap().is_empty());
+        assert!(entries_by_id(&conn, &[], View::Library).unwrap().is_empty());
     }
 
     #[test]

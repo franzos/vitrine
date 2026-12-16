@@ -9,11 +9,13 @@ use crate::catalog::faces::ModelId;
 use crate::catalog::filter::{Area, FaceCount, Filter, PlaceSel};
 use crate::catalog::geo;
 use crate::catalog::people::{Person, PersonId};
+use crate::catalog::view::View;
 use crate::config;
 use crate::db;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FilterBar {
+    pub view: View,
     pub count: FaceCount,
     pub people: BTreeSet<PersonId>,
     pub unknown: bool,
@@ -29,10 +31,17 @@ pub struct PlaceOptions {
     cities: Vec<(i64, String, u64)>,
 }
 
+#[cfg(test)]
+impl PlaceOptions {
+    pub fn countries(&self) -> &[(String, String, u64)] {
+        &self.countries
+    }
+}
+
 impl PlaceOptions {
     /// Drops selections that are no longer in use.
-    pub fn reload(&mut self, conn: &Connection, sel: &mut PlaceSel) -> db::Result<()> {
-        self.countries = geo::countries(conn)?;
+    pub fn reload(&mut self, conn: &Connection, sel: &mut PlaceSel, view: View) -> db::Result<()> {
+        self.countries = geo::countries(conn, view)?;
         self.regions.clear();
         self.cities.clear();
         keep_known(&mut sel.country, &self.countries);
@@ -41,7 +50,7 @@ impl PlaceOptions {
             sel.city = None;
             return Ok(());
         };
-        self.regions = geo::regions(conn, country)?;
+        self.regions = geo::regions(conn, country, view)?;
         for (code, name, _) in &mut self.regions {
             if name.is_empty() {
                 *name = format!("region {code}");
@@ -52,7 +61,7 @@ impl PlaceOptions {
             sel.city = None;
             return Ok(());
         };
-        self.cities = geo::cities(conn, country, region)?;
+        self.cities = geo::cities(conn, country, region, view)?;
         keep_known(&mut sel.city, &self.cities);
         Ok(())
     }
@@ -68,14 +77,23 @@ fn keep_known<K: PartialEq>(value: &mut Option<K>, options: &[(K, String, u64)])
 }
 
 impl FilterBar {
+    /// Whether a filter is set; the view isn't a filter.
     #[must_use]
     pub fn is_active(&self) -> bool {
-        *self != Self::default()
+        *self != self.cleared()
+    }
+
+    fn cleared(&self) -> Self {
+        Self {
+            view: self.view,
+            ..Self::default()
+        }
     }
 
     #[must_use]
     pub fn filter(&self, model: Option<ModelId>, faces: &config::Faces) -> Filter {
         Filter {
+            view: self.view,
             model,
             min_score: faces.min_score,
             min_face_size: faces.min_face_size,
@@ -93,7 +111,7 @@ impl FilterBar {
         }
     }
 
-    /// Draws the controls, the face ones only with `people`; returns whether the filter changed. Ignored people aren't offered.
+    /// Draws the view and the filters, the face ones only with `people`; returns whether either changed. Ignored people aren't offered.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -101,6 +119,14 @@ impl FilterBar {
         places: &PlaceOptions,
     ) -> bool {
         let before = self.clone();
+        for (view, label) in [
+            (View::Library, "Library"),
+            (View::Hidden, "Hidden"),
+            (View::Defect, "Defect"),
+        ] {
+            ui.selectable_value(&mut self.view, view, label);
+        }
+        ui.separator();
         if let Some(people) = people {
             self.show_faces(ui, people);
             ui.separator();
@@ -117,7 +143,7 @@ impl FilterBar {
             .add_enabled(self.is_active(), egui::Button::new("Clear filters"))
             .clicked()
         {
-            *self = Self::default();
+            *self = self.cleared();
         }
         *self != before
     }
@@ -236,15 +262,26 @@ mod tests {
     }
 
     #[test]
-    fn gui_clear_filters_resets_area() {
+    fn gui_clear_filters_resets_area_and_keeps_the_view() {
         let mut harness = harness(FilterBar {
             area: Some(AREA),
             ..FilterBar::default()
         });
+        harness.get_by_label("Hidden").click();
+        harness.run();
+        assert_eq!(harness.state().view, View::Hidden);
+        assert!(harness.state().is_active());
         harness.get_by_label("Area");
         harness.get_by_label("Clear filters").click();
         harness.run();
-        assert_eq!(*harness.state(), FilterBar::default());
+        assert_eq!(
+            *harness.state(),
+            FilterBar {
+                view: View::Hidden,
+                ..FilterBar::default()
+            }
+        );
+        assert!(!harness.state().is_active());
         assert!(harness.query_by_label("Area").is_none());
     }
 

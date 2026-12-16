@@ -15,8 +15,11 @@ use crate::nav::{NavSet, Selection};
 use crate::thumbs::generate::BUCKETS;
 use crate::video;
 
-/// Tile edge in points.
-pub const TILE: f32 = 192.0;
+/// Tile edge range in points.
+pub const MIN_TILE: f32 = 96.0;
+pub const MAX_TILE: f32 = 384.0;
+const DEFAULT_TILE: f32 = 192.0;
+const TILE_STEP: f32 = 16.0;
 const TEXTURES: usize = 600;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,6 +31,10 @@ pub struct Layout {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Open(usize),
+    /// For the targets: the selection, else the cursor.
+    Hide,
+    Unhide,
+    Delete,
 }
 
 pub struct Grid {
@@ -37,6 +44,7 @@ pub struct Grid {
     layout: Layout,
     scroll_to: Option<f32>,
     reveal: bool,
+    tile: f32,
 }
 
 impl Grid {
@@ -49,6 +57,25 @@ impl Grid {
             layout: Layout::default(),
             scroll_to: None,
             reveal: false,
+            tile: DEFAULT_TILE,
+        }
+    }
+
+    /// Tile edge in points.
+    #[must_use]
+    pub fn tile(&self) -> f32 {
+        self.tile
+    }
+
+    /// Clamps to `MIN_TILE..=MAX_TILE`; keeps the cursor's row in view.
+    pub fn set_tile(&mut self, tile: f32) {
+        if !tile.is_finite() {
+            return;
+        }
+        let tile = tile.clamp(MIN_TILE, MAX_TILE);
+        if tile != self.tile {
+            self.tile = tile;
+            self.reveal = true;
         }
     }
 
@@ -138,28 +165,34 @@ impl Grid {
             .find_map(|&b| self.textures.get(&(sha256, b)).cloned())
     }
 
+    /// `hidden` when the entries are hidden ones, which the tile menu offers to unhide; `can_delete` and `can_hide` enable those entries.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         nav: &mut NavSet,
         selection: &mut Selection,
+        hidden: bool,
+        can_delete: bool,
+        can_hide: bool,
     ) -> Option<Action> {
         self.receive(ui.ctx());
+        self.resize(ui);
+        let tile = self.tile;
         let spacing = ui.spacing().item_spacing;
         let width = ui.available_width() - ui.spacing().scroll.allocated_width();
-        let columns = (((width + spacing.x) / (TILE + spacing.x)).floor() as usize).max(1);
+        let columns = columns(width, tile, spacing.x);
         let rows = nav.len().div_ceil(columns);
         self.layout = Layout { columns, rows };
-        let bucket = bucket_for(TILE * ui.ctx().pixels_per_point());
+        let bucket = bucket_for(tile * ui.ctx().pixels_per_point());
 
-        let mut action = self.keyboard(ui, nav, selection, columns);
+        let mut action = self.keyboard(ui, nav, selection, columns, can_delete);
 
         let mut area = ScrollArea::vertical().auto_shrink(false).id_salt("grid");
         if let Some(offset) = self.scroll_to.take() {
             area = area.vertical_scroll_offset(offset);
         }
         let mut wanted = Vec::new();
-        let output = area.show_rows(ui, TILE, rows, |ui, range| {
+        let output = area.show_rows(ui, tile, rows, |ui, range| {
             for row in range {
                 ui.horizontal(|ui| {
                     for index in row * columns..((row + 1) * columns).min(nav.len()) {
@@ -167,7 +200,8 @@ impl Grid {
                         let id = entry.id;
                         let cursor = nav.cursor() == Some(index);
                         let picked = selection.contains(id);
-                        let response = self.tile(ui, entry, bucket, cursor, picked, &mut wanted);
+                        let response =
+                            self.paint_tile(ui, entry, bucket, cursor, picked, &mut wanted);
                         let modifiers = if response.clicked() {
                             click_modifiers(ui)
                         } else {
@@ -186,6 +220,28 @@ impl Grid {
                             }
                             nav.set_cursor(index);
                         }
+                        if response.secondary_clicked() && !selection.contains(id) {
+                            selection.clear();
+                            nav.set_cursor(index);
+                        }
+                        response.context_menu(|ui| {
+                            let (label, hide) = if hidden {
+                                ("Unhide", Action::Unhide)
+                            } else {
+                                ("Hide", Action::Hide)
+                            };
+                            if ui.add_enabled(can_hide, egui::Button::new(label)).clicked() {
+                                action = Some(hide);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(can_delete, egui::Button::new("Delete"))
+                                .clicked()
+                            {
+                                action = Some(Action::Delete);
+                                ui.close();
+                            }
+                        });
                     }
                 });
             }
@@ -194,14 +250,14 @@ impl Grid {
         if std::mem::take(&mut self.reveal)
             && let Some(cursor) = nav.cursor()
         {
-            let pitch = TILE + spacing.y;
+            let pitch = tile + spacing.y;
             let top = (cursor / columns) as f32 * pitch;
             let offset = output.state.offset.y;
             let height = output.inner_rect.height();
             if top < offset {
                 self.scroll_to = Some(top);
-            } else if top + TILE > offset + height {
-                self.scroll_to = Some(top + TILE - height);
+            } else if top + tile > offset + height {
+                self.scroll_to = Some(top + tile - height);
             }
             if self.scroll_to.is_some() {
                 ui.ctx().request_repaint();
@@ -232,17 +288,42 @@ impl Grid {
         }
     }
 
+    /// Ctrl+scroll over the grid, and Ctrl +/-/0.
+    fn resize(&mut self, ui: &egui::Ui) {
+        if ui.ui_contains_pointer() {
+            let zoom = ui.input(egui::InputState::zoom_delta);
+            if zoom != 1.0 {
+                self.set_tile(self.tile * zoom);
+            }
+        }
+        if !keys_free(ui) {
+            return;
+        }
+        let (grow, shrink, reset) = ui.input_mut(|i| {
+            let grow = i.consume_key(Modifiers::COMMAND, KeyCode::Equals)
+                | i.consume_key(Modifiers::COMMAND, KeyCode::Plus);
+            let shrink = i.consume_key(Modifiers::COMMAND, KeyCode::Minus);
+            let reset = i.consume_key(Modifiers::COMMAND, KeyCode::Num0);
+            (grow, shrink, reset)
+        });
+        if reset {
+            self.set_tile(DEFAULT_TILE);
+        } else if grow {
+            self.set_tile(self.tile + TILE_STEP);
+        } else if shrink {
+            self.set_tile(self.tile - TILE_STEP);
+        }
+    }
+
     fn keyboard(
         &mut self,
         ui: &egui::Ui,
         nav: &mut NavSet,
         selection: &mut Selection,
         columns: usize,
+        can_delete: bool,
     ) -> Option<Action> {
-        if ui.memory(|m| m.focused().is_some())
-            || egui::Popup::is_any_open(ui.ctx())
-            || nav.is_empty()
-        {
+        if !keys_free(ui) || nav.is_empty() {
             return None;
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, KeyCode::A)) {
@@ -269,10 +350,13 @@ impl Grid {
         if open {
             return nav.cursor().map(Action::Open);
         }
+        if can_delete && ui.input(|i| i.key_pressed(KeyCode::Delete)) {
+            return Some(Action::Delete);
+        }
         None
     }
 
-    fn tile(
+    fn paint_tile(
         &mut self,
         ui: &mut egui::Ui,
         entry: &Entry,
@@ -281,7 +365,8 @@ impl Grid {
         picked: bool,
         wanted: &mut Vec<Request>,
     ) -> egui::Response {
-        let (rect, response) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::click());
+        let tile = self.tile;
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(tile), Sense::click());
         let name = file_name(entry);
         response
             .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, cursor, &name));
@@ -293,7 +378,7 @@ impl Grid {
         let texture = key.and_then(|key| self.textures.get(&key));
         if let Some(texture) = texture {
             let size = texture.size_vec2();
-            let scale = (TILE / size.x).min(TILE / size.y);
+            let scale = (tile / size.x).min(tile / size.y);
             let fitted = Rect::from_center_size(rect.center(), size * scale);
             painter.image(
                 texture.id(),
@@ -321,7 +406,7 @@ impl Grid {
                     text,
                 );
             }
-            let galley = painter.layout(name, FontId::proportional(12.0), text, TILE - 16.0);
+            let galley = painter.layout(name, FontId::proportional(12.0), text, tile - 16.0);
             let pos = rect.center() - galley.size() / 2.0;
             painter.galley(pos, galley, text);
         }
@@ -349,6 +434,17 @@ impl Grid {
         }
         response
     }
+}
+
+/// No text field, modal or popup owns the keyboard.
+fn keys_free(ui: &egui::Ui) -> bool {
+    !ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
+        && !egui::Popup::is_any_open(ui.ctx())
+}
+
+/// Tiles of edge `tile` with `spacing` between them that fit in `width`; at least one.
+fn columns(width: f32, tile: f32, spacing: f32) -> usize {
+    (((width + spacing) / (tile + spacing)).floor() as usize).max(1)
 }
 
 fn duration_badge(painter: &egui::Painter, tile: Rect, ms: u64) {
@@ -509,7 +605,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            grid.tile(ui, &entry, BUCKETS[0], false, false, &mut Vec::new());
+            grid.paint_tile(ui, &entry, BUCKETS[0], false, false, &mut Vec::new());
         });
         output.textures_delta.clear();
         let texts: Vec<String> = output
@@ -527,7 +623,33 @@ mod tests {
     fn bucket_covers_tile_pixels() {
         assert_eq!(bucket_for(192.0), 256);
         assert_eq!(bucket_for(256.0), 256);
+        assert_eq!(bucket_for(257.0), 512);
         assert_eq!(bucket_for(288.0), 512);
+        assert_eq!(bucket_for(MAX_TILE), 512);
         assert_eq!(bucket_for(768.0), 512);
+    }
+
+    #[test]
+    fn set_tile_clamps_to_the_range() {
+        let mut grid = Grid::new(None);
+        assert_eq!(grid.tile(), DEFAULT_TILE);
+        grid.set_tile(10.0);
+        assert_eq!(grid.tile(), MIN_TILE);
+        grid.set_tile(1000.0);
+        assert_eq!(grid.tile(), MAX_TILE);
+        grid.set_tile(f32::NAN);
+        assert_eq!(grid.tile(), MAX_TILE);
+        grid.set_tile(200.0);
+        assert_eq!(grid.tile(), 200.0);
+    }
+
+    #[test]
+    fn columns_fit_the_width() {
+        assert_eq!(columns(0.0, 192.0, 8.0), 1);
+        assert_eq!(columns(191.0, 192.0, 8.0), 1);
+        assert_eq!(columns(392.0, 192.0, 8.0), 2);
+        assert_eq!(columns(1000.0, 192.0, 8.0), 5);
+        assert_eq!(columns(1000.0, MIN_TILE, 8.0), 9);
+        assert_eq!(columns(1000.0, MAX_TILE, 8.0), 2);
     }
 }

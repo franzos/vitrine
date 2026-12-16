@@ -47,6 +47,11 @@ pub enum Action {
     OpenPerson(PersonId),
     /// A face or person edit from the Info panel.
     Edit(Edit),
+    /// For the image under the cursor.
+    Hide,
+    Unhide,
+    /// Asks before deleting the image under the cursor.
+    Delete,
 }
 
 /// The location shown in the bottom bar and the Info panel.
@@ -76,6 +81,12 @@ pub struct Viewer {
     notices: (Sender<String>, Receiver<String>),
     picker: PlacePicker,
     info_open: bool,
+    /// The entries are hidden ones, so the image gets Unhide instead of Hide.
+    pub hidden: bool,
+    /// Enables Delete.
+    pub can_delete: bool,
+    /// Enables Hide and Unhide.
+    pub can_hide: bool,
 }
 
 /// Tiles are uploaded a few per frame.
@@ -121,6 +132,9 @@ impl Viewer {
             notices: mpsc::channel(),
             picker: PlacePicker::default(),
             info_open: false,
+            hidden: false,
+            can_delete: false,
+            can_hide: true,
         }
     }
 
@@ -179,7 +193,8 @@ impl Viewer {
         if let Some(notice) = self.notices.1.try_iter().last() {
             self.message = Some(notice);
         }
-        if self.keyboard(ui, nav) {
+        let (close, mut pressed) = self.keyboard(ui, nav);
+        if close {
             self.close(gl);
             return Some(Action::Close);
         }
@@ -256,21 +271,32 @@ impl Viewer {
             );
         }
 
-        self.overlay(ui, rect, nav, index, &entry, size);
+        pressed = pressed.or(self.overlay(ui, rect, nav, index, &entry, size));
         Self::location_bar(ui, rect, &entry, places);
         let panel = panel.unwrap_or_default();
         if !panel.picking {
             self.picker.reset();
         }
-        panel.action
+        pressed.or(panel.action)
     }
 
-    /// Returns whether to close; inert while a text field or popup takes the keys.
-    fn keyboard(&mut self, ui: &egui::Ui, nav: &mut NavSet) -> bool {
-        if ui.ctx().egui_wants_keyboard_input() || Popup::is_any_open(ui.ctx()) {
-            return false;
+    fn hide_action(&self) -> Action {
+        if self.hidden {
+            Action::Unhide
+        } else {
+            Action::Hide
         }
-        let (delta, close, fit, actual, external, info, play) = ui.input(|i| {
+    }
+
+    /// Returns whether to close, and a hide, unhide or delete; inert while a text field, popup or modal takes the keys.
+    fn keyboard(&mut self, ui: &egui::Ui, nav: &mut NavSet) -> (bool, Option<Action>) {
+        if ui.ctx().egui_wants_keyboard_input()
+            || Popup::is_any_open(ui.ctx())
+            || ui.memory(|m| m.top_modal_layer().is_some())
+        {
+            return (false, None);
+        }
+        let (delta, close, fit, actual, external, info, play, hide, delete) = ui.input(|i| {
             let delta = [
                 (Key::ArrowLeft, -1),
                 (Key::PageUp, -1),
@@ -301,6 +327,8 @@ impl Viewer {
                         }
                     )
                 }),
+                i.key_pressed(Key::H),
+                i.key_pressed(Key::Delete),
             )
         });
         if info {
@@ -324,7 +352,14 @@ impl Viewer {
         if play && let Some(entry) = nav.current().filter(|e| e.kind == Kind::Video) {
             self.launch(ui.ctx(), self.player.clone(), vec![entry.path.clone()]);
         }
-        close
+        let action = if hide && self.can_hide {
+            Some(self.hide_action())
+        } else if delete && self.can_delete {
+            Some(Action::Delete)
+        } else {
+            None
+        };
+        (close, action)
     }
 
     /// Wheel zoom applies only while the pointer is over the image, so the panel scrolls without zooming.
@@ -469,6 +504,7 @@ impl Viewer {
         }
     }
 
+    /// Returns the Hide, Unhide or Delete click.
     fn overlay(
         &mut self,
         ui: &mut egui::Ui,
@@ -477,7 +513,7 @@ impl Viewer {
         index: usize,
         entry: &Entry,
         size: Option<Vec2>,
-    ) {
+    ) -> Option<Action> {
         let bar = Rect::from_min_size(rect.min, vec2(rect.width(), BAR));
         ui.painter()
             .rect_filled(bar, 0.0, Color32::from_black_alpha(160));
@@ -497,7 +533,8 @@ impl Viewer {
             parts.push(message.clone());
         }
         let line = parts.join("   ");
-        let (mut external, mut show, mut play) = (false, false, false);
+        let (mut external, mut show, mut play, mut hide, mut delete) =
+            (false, false, false, false, false);
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(bar.shrink2(vec2(8.0, 2.0)))
@@ -507,6 +544,13 @@ impl Viewer {
                 ui.label(line);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.toggle_value(&mut self.info_open, "Info");
+                    delete = ui
+                        .add_enabled(self.can_delete, egui::Button::new("Delete"))
+                        .clicked();
+                    let label = if self.hidden { "Unhide" } else { "Hide" };
+                    hide = ui
+                        .add_enabled(self.can_hide, egui::Button::new(label))
+                        .clicked();
                     external = ui.button("Open in external viewer").clicked();
                     show = ui.button("Show in file manager").clicked();
                     if entry.kind == Kind::Video {
@@ -523,6 +567,11 @@ impl Viewer {
         }
         if play {
             self.launch(ui.ctx(), self.player.clone(), vec![entry.path.clone()]);
+        }
+        if delete {
+            Some(Action::Delete)
+        } else {
+            hide.then(|| self.hide_action())
         }
     }
 
