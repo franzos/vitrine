@@ -12,7 +12,7 @@ use crate::geo;
 use crate::index;
 use crate::lock::IndexLock;
 
-/// Read-only image catalog and viewer.
+/// Image catalog and viewer with optional face recognition.
 ///
 /// Without a subcommand, opens the viewer on PATH or the configured roots.
 #[derive(Debug, Parser)]
@@ -32,7 +32,13 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Index the configured roots, or PATH
-    Index { path: Option<PathBuf> },
+    Index {
+        path: Option<PathBuf>,
+
+        /// Also read unchanged files again whose last read failed
+        #[arg(long)]
+        retry_errors: bool,
+    },
     /// Manage face recognition
     Faces {
         #[command(subcommand)]
@@ -78,7 +84,7 @@ pub fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         None => viewer(&paths, &config, cli.path),
-        Some(Command::Index { path }) => index(&paths, &config, path),
+        Some(Command::Index { path, retry_errors }) => index(&paths, &config, path, retry_errors),
         Some(Command::Faces {
             command: FacesCommand::Fetch,
         }) => faces_fetch(&paths, &config),
@@ -108,7 +114,7 @@ fn viewer(paths: &Paths, config: &Config, path: Option<PathBuf>) -> Result<()> {
     crate::gui::run(paths, &roots, config)
 }
 
-fn index(paths: &Paths, config: &Config, path: Option<PathBuf>) -> Result<()> {
+fn index(paths: &Paths, config: &Config, path: Option<PathBuf>, retry_errors: bool) -> Result<()> {
     let roots = match path {
         Some(path) => vec![
             path.canonicalize()
@@ -124,6 +130,7 @@ fn index(paths: &Paths, config: &Config, path: Option<PathBuf>) -> Result<()> {
         paths,
         &roots,
         &config.faces,
+        retry_errors,
         &AtomicBool::new(false),
         |_| {},
     )?;
@@ -288,7 +295,18 @@ mod tests {
         let cli = Cli::try_parse_from(["vitrine", "index", "/photos"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Index { path: Some(_) })
+            Some(Command::Index {
+                path: Some(_),
+                retry_errors: false
+            })
+        ));
+        let cli = Cli::try_parse_from(["vitrine", "index", "--retry-errors"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Index {
+                path: None,
+                retry_errors: true
+            })
         ));
         let cli =
             Cli::try_parse_from(["vitrine", "faces", "recluster", "--config", "/c.toml"]).unwrap();

@@ -97,12 +97,6 @@ pub fn cluster(points: &[Point], level: u32) -> Vec<Cluster> {
     clusters
 }
 
-/// The points of the cluster `key` at `level`, in input order.
-pub fn members(points: &[Point], level: u32, key: (u32, u32)) -> impl Iterator<Item = &Point> {
-    let size = cell_size(level);
-    points.iter().filter(move |p| self::key(p, size) == key)
-}
-
 /// The topmost cluster whose bubble contains `pointer`, given `clusters` drawn in slice order.
 #[must_use]
 pub fn hit<'a>(
@@ -157,8 +151,7 @@ mod tests {
         assert_eq!(a.iter().map(|c| c.count).sum::<usize>(), points.len());
 
         let big = a[1];
-        let ids: Vec<i64> = members(&points, 4, big.key).map(|p| p.id).collect();
-        assert_eq!(ids, [1, 2, 4]);
+        assert_eq!((big.first, big.count), (1, 3));
 
         let mut more = points.clone();
         more.push(pt(5, 0.9, 0.1));

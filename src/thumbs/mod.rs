@@ -75,6 +75,16 @@ pub fn put(conn: &Connection, sha256: &Sha256, bucket: u32, thumb: &Thumb) -> Re
     Ok(())
 }
 
+/// Removes every bucket of `shas` in one transaction.
+pub fn remove(conn: &mut Connection, shas: &[Sha256]) -> Result<()> {
+    let tx = conn.transaction()?;
+    for sha256 in shas {
+        tx.execute("DELETE FROM thumbs WHERE sha256 = ?1", [sha256])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,7 +121,7 @@ mod tests {
     #[test]
     fn put_get_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let conn = open(&dir.path().join("cache/thumbs.db")).unwrap();
+        let mut conn = open(&dir.path().join("cache/thumbs.db")).unwrap();
         let thumb = Thumb {
             jpeg: vec![0xff, 0xd8, 1, 2],
             width: 256,
@@ -137,5 +147,8 @@ mod tests {
             keys(&conn).unwrap(),
             HashSet::from([([1; 32], 256), ([1; 32], 512), ([2; 32], 256)])
         );
+
+        remove(&mut conn, &[[1; 32], [3; 32]]).unwrap();
+        assert_eq!(keys(&conn).unwrap(), HashSet::from([([2; 32], 256)]));
     }
 }

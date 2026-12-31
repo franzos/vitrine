@@ -20,18 +20,33 @@ pub struct Outcome {
 #[must_use]
 pub fn run(cfg: &Delete, paths: &[PathBuf]) -> Outcome {
     let error = match cfg.mode {
-        DeleteMode::Trash => trash::delete_all(paths).err().map(|e| e.to_string()),
+        DeleteMode::Trash => move_to_trash(paths),
         DeleteMode::Command => run_command(&cfg.command, paths, ARGV_BUDGET),
     };
-    let (gone, failed) = paths.iter().cloned().partition(|p| {
-        // a dangling symlink left behind is still on disk
-        matches!(p.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    });
+    let (gone, failed) = paths.iter().cloned().partition(|p| is_gone(p));
     Outcome {
         gone,
         failed,
         error,
     }
+}
+
+/// A dangling symlink is still on disk.
+fn is_gone(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Tries every path; returns the first error of one still on disk.
+fn move_to_trash(paths: &[PathBuf]) -> Option<String> {
+    let mut first_error = None;
+    for path in paths {
+        if let Err(e) = trash::delete(path)
+            && !is_gone(path)
+        {
+            first_error.get_or_insert(e.to_string());
+        }
+    }
+    first_error
 }
 
 /// Runs `command` with `paths` appended, split into invocations of at most `budget` argv bytes; returns the first error.
@@ -163,14 +178,14 @@ mod tests {
             "#!/bin/sh\nfor p; do case \"${p##*/}\" in keep*) echo \"refused $p\" >&2; st=1;; *) rm -- \"$p\";; esac; done\nexit ${st:-0}\n",
         )
         .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
         let drop = files(dir.path(), 2);
         let keep = dir.path().join("keep.jpg");
         fs::write(&keep, b"x").unwrap();
         let paths = vec![drop[0].clone(), keep.clone(), drop[1].clone()];
 
-        let outcome = run(&command(&[script.to_str().unwrap()]), &paths);
-        assert_eq!(outcome.gone, drop);
+        // running a just written script directly can fail with "Text file busy" while another test forks
+        let outcome = run(&command(&["sh", script.to_str().unwrap()]), &paths);
+        assert_eq!(outcome.gone, drop, "{:?}", outcome.error);
         assert_eq!(outcome.failed, std::slice::from_ref(&keep));
         assert_eq!(
             outcome.error.as_deref(),
@@ -240,6 +255,29 @@ mod tests {
             }
         );
         assert_eq!(found, (true, true), "{}", trashed.display());
+    }
+
+    #[test]
+    #[ignore = "moves one file into the trash; needs XDG_DATA_HOME below the temp dir"]
+    fn trash_goes_on_after_a_path_that_fails() {
+        let data_home = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap_or_default());
+        if !data_home.starts_with(std::env::temp_dir()) {
+            eprintln!("skipping: XDG_DATA_HOME is not below the temp dir");
+            return;
+        }
+        // on the file system of the home trash, so no other trash is used
+        let dir = tempfile::tempdir_in(&data_home).unwrap();
+        let bad = dir.path().join("no-folder/a.jpg");
+        let good = files(dir.path(), 1).remove(0);
+
+        let outcome = run(&Delete::default(), &[bad.clone(), good.clone()]);
+        assert_eq!(outcome.gone, [bad, good.clone()]);
+        assert!(outcome.failed.is_empty());
+        assert_eq!(outcome.error, None);
+        let trashed = data_home
+            .join("Trash/files")
+            .join(good.file_name().unwrap());
+        assert!(trashed.exists(), "{}", trashed.display());
     }
 
     #[test]

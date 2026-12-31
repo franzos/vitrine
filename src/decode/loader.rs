@@ -3,17 +3,25 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use file_format::FileFormat;
-use image::{DynamicImage, GrayAlphaImage, ImageDecoder, ImageReader, RgbImage, RgbaImage};
-use jxl_oxide::{JxlImage, PixelFormat};
+use image::{
+    DynamicImage, GrayAlphaImage, ImageDecoder, ImageFormat, ImageReader, RgbImage, RgbaImage,
+};
+use jxl_oxide::{AllocTracker, JxlImage, JxlImageBuilder, PixelFormat};
 use quickraw::Export;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Seek};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 use tiff::decoder::Limits;
 
 /// Largest decode buffer in bytes (2 GiB, about 500 MP of RGBA).
 const MAX_ALLOC: u64 = 2 << 30;
+
+/// Memory libjpeg-turbo may use besides the output; a 200 MP progressive 4:2:0 JPEG needs 600 MB.
+pub(crate) const JPEG_MEMORY: usize = 1 << 30;
+
+/// Memory jxl-oxide may use per image; 2 GiB refuses a 100 MP photo.
+const JXL_MEMORY: usize = 4 << 30;
 
 /// RAW extensions; quickraw reads their embedded preview (DNG, Nikon, Sony, Panasonic, Olympus, Fujifilm).
 pub(crate) const RAW_EXTENSIONS: &[&str] = &["dng", "nef", "nrw", "arw", "rw2", "orf", "raf"];
@@ -24,7 +32,7 @@ pub(crate) fn check_dimensions(width: u32, height: u32) -> Result<()> {
 }
 
 fn check_decode_bytes(width: u32, height: u32, bytes_per_pixel: u64) -> Result<()> {
-    let bytes = u64::from(width) * u64::from(height) * bytes_per_pixel;
+    let bytes = (u64::from(width) * u64::from(height)).saturating_mul(bytes_per_pixel);
     if bytes > MAX_ALLOC {
         bail!("{width}x{height} is larger than the decode limit of {MAX_ALLOC} bytes");
     }
@@ -103,8 +111,10 @@ pub fn open_image(img_location: &Path) -> Result<DynamicImage> {
         "jpg" | "jpeg" => match load_jpeg_turbojpeg(img_location) {
             Ok(i) => Ok(i),
             // libjpeg-turbo fails on what libjpeg only warns about (e.g. a missing EOI); `image` tolerates it
-            Err(turbo_error) => decode_limited(ImageReader::open(img_location)?)
-                .map_err(|e| anyhow!("{e} (libjpeg-turbo: {turbo_error})")),
+            Err(turbo_error) => {
+                decode_limited(ImageReader::open(img_location)?.with_guessed_format()?)
+                    .map_err(|e| anyhow!("{e} (libjpeg-turbo: {turbo_error})"))
+            }
         },
         "tif" | "tiff" => match load_tiff(img_location) {
             Ok(buf) => Ok(buf),
@@ -124,14 +134,54 @@ pub fn open_image(img_location: &Path) -> Result<DynamicImage> {
     Ok(image)
 }
 
+/// The JPEG inside a Fujifilm RAF, which also holds its EXIF; `None` for other files.
+pub(crate) fn raf_jpeg(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    let mut header = Vec::with_capacity(92);
+    file.by_ref().take(92).read_to_end(&mut header)?;
+    if !header.starts_with(b"FUJIFILMCCD-RAW") {
+        return Ok(None);
+    }
+    let field = |at: usize| {
+        let bytes = header.get(at..)?.first_chunk()?;
+        Some(u32::from_be_bytes(*bytes))
+    };
+    let (Some(offset), Some(length)) = (field(84), field(88)) else {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    };
+    file.seek(SeekFrom::Start(offset.into()))?;
+    let mut jpeg = Vec::new();
+    file.take(length.into()).read_to_end(&mut jpeg)?;
+    if jpeg.len() < length as usize {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Some(jpeg))
+}
+
+/// EXIF of `path`, from the embedded JPEG for a RAF.
+pub(crate) fn read_exif(path: &Path) -> Result<exif::Exif, exif::Error> {
+    let reader = exif::Reader::new();
+    match raf_jpeg(path)? {
+        Some(jpeg) => reader.read_from_container(&mut Cursor::new(jpeg)),
+        None => reader.read_from_container(&mut BufReader::new(File::open(path)?)),
+    }
+}
+
 /// Embedded preview, rotated by the RAW's orientation.
 fn load_raw(img_location: &Path) -> Result<DynamicImage> {
+    if let Some(jpeg) = raf_jpeg(img_location)? {
+        return load_preview(&jpeg, &jpeg);
+    }
     let raw_data = std::fs::read(img_location)?;
     let (thumbnail_data, _orientation) = Export::export_thumbnail_data(&raw_data)?;
-    let mut image =
-        decode_limited(ImageReader::new(Cursor::new(thumbnail_data)).with_guessed_format()?)?;
     // quickraw's orientation type is private, so the same IFD0 tag is read here
-    reorient(&mut image, exif_orientation(&mut Cursor::new(&raw_data)));
+    load_preview(thumbnail_data, &raw_data)
+}
+
+/// `container` holds the EXIF with the orientation.
+fn load_preview(preview: &[u8], container: &[u8]) -> Result<DynamicImage> {
+    let mut image = decode_limited(ImageReader::new(Cursor::new(preview)).with_guessed_format()?)?;
+    reorient(&mut image, exif_orientation(&mut Cursor::new(container)));
     Ok(image)
 }
 
@@ -291,8 +341,12 @@ fn fit(oldvalue: f32, oldmin: f32, oldmax: f32, newmin: f32, newmax: f32) -> f32
     (((oldvalue - oldmin) * (newmax - newmin)) / (oldmax - oldmin)) + newmin
 }
 
+pub(crate) fn jxl_builder() -> JxlImageBuilder {
+    JxlImage::builder().alloc_tracker(AllocTracker::with_limit(JXL_MEMORY))
+}
+
 fn load_jxl(img_location: &Path) -> Result<DynamicImage> {
-    let mut image = JxlImage::builder()
+    let mut image = jxl_builder()
         .open(img_location)
         .map_err(|e| anyhow!("{e}"))?;
     let colorencoding = jxl_oxide::EnumColourEncoding::srgb(jxl_oxide::RenderingIntent::Perceptual);
@@ -312,17 +366,17 @@ fn load_jxl(img_location: &Path) -> Result<DynamicImage> {
         .map_err(|e| anyhow!("{e}"))
         .context("Can't render JXL")?;
 
-    let framebuffer = render.image_all_channels();
-    let (width, height) = (
-        u32::try_from(framebuffer.width())?,
-        u32::try_from(framebuffer.height())?,
-    );
-    let samples = framebuffer
-        .buf()
-        .par_iter()
-        .map(|x| x * 255. + 0.5)
-        .map(|x| x as u8)
-        .collect::<Vec<_>>();
+    let mut stream = render.stream();
+    let (width, height) = (stream.width(), stream.height());
+    if u64::from(stream.channels()) != channels {
+        bail!(
+            "JXL: {} channels for {:?}",
+            stream.channels(),
+            image.pixel_format()
+        );
+    }
+    let mut samples = vec![0; width as usize * height as usize * stream.channels() as usize];
+    stream.write_to_buffer::<u8>(&mut samples);
     let image_result = match image.pixel_format() {
         PixelFormat::Graya => DynamicImage::ImageLumaA8(
             GrayAlphaImage::from_raw(width, height, samples)
@@ -362,7 +416,7 @@ fn rotate_dynimage(di: &mut DynamicImage, path: &Path) -> Result<()> {
 
 fn orientation_of(path: &Path) -> Result<image::metadata::Orientation> {
     let reader = ImageReader::open(path)?.with_guessed_format()?;
-    if reader.format() == Some(image::ImageFormat::Jpeg) {
+    if reader.format() == Some(ImageFormat::Jpeg) {
         // The decoder reads the whole file; the EXIF reader stops at the EXIF block
         return Ok(exif_orientation(&mut BufReader::new(File::open(path)?)));
     }
@@ -391,9 +445,16 @@ pub fn orientation(exif: &exif::Exif) -> image::metadata::Orientation {
 /// Decodes with `image` capped at [`MAX_ALLOC`]; its 512 MiB default refuses 200 MP photos.
 fn decode_limited<R: BufRead + Seek>(mut reader: ImageReader<R>) -> Result<DynamicImage> {
     reader.limits(image_limits());
+    let jpeg = reader.format() == Some(ImageFormat::Jpeg);
     let decoder = reader.into_decoder()?;
+    // a progressive JPEG's coefficients take 6 bytes per pixel on top of the output, which `max_alloc` misses
+    let bytes_per_pixel = if jpeg {
+        10
+    } else {
+        u64::from(decoder.color_type().bytes_per_pixel()).max(4)
+    };
     let (width, height) = decoder.dimensions();
-    check_dimensions(width, height)?;
+    check_decode_bytes(width, height, bytes_per_pixel)?;
     Ok(DynamicImage::from_decoder(decoder)?)
 }
 
@@ -469,6 +530,7 @@ where
 fn load_jpeg_turbojpeg(img_location: &Path) -> Result<DynamicImage> {
     let jpeg_data = std::fs::read(img_location)?;
     let mut decompressor = turbojpeg::Decompressor::new()?;
+    decompressor.set_max_memory(Some(JPEG_MEMORY))?;
     let header = decompressor.read_header(&jpeg_data)?;
     let (width, height) = (header.width, header.height);
     check_dimensions(u32::try_from(width)?, u32::try_from(height)?)?;

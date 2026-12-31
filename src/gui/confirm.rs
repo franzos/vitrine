@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Id, Modal};
 
-use crate::catalog::images::ImageId;
+use crate::catalog::images::Entry;
 use crate::config::{Delete, DeleteMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,17 +13,17 @@ pub enum Answer {
 
 pub struct Confirm {
     /// Captured when the dialog opens, so a selection change behind it doesn't change what goes.
-    pub ids: Vec<ImageId>,
+    pub shown: Vec<Entry>,
     prompt: String,
     focused: bool,
 }
 
 impl Confirm {
     #[must_use]
-    pub fn new(ids: Vec<ImageId>, delete: &Delete) -> Self {
-        let prompt = prompt(ids.len(), delete);
+    pub fn new(shown: Vec<Entry>, delete: &Delete) -> Self {
+        let prompt = prompt(shown.len(), delete);
         Self {
-            ids,
+            shown,
             prompt,
             focused: false,
         }

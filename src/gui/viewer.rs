@@ -148,6 +148,11 @@ impl Viewer {
         self.info_open
     }
 
+    #[cfg(test)]
+    pub fn open_info(&mut self) {
+        self.info_open = true;
+    }
+
     pub fn open(&mut self) {
         self.open = true;
         self.view = View::Fit;
@@ -807,6 +812,8 @@ mod tests {
                     width: None,
                     height: None,
                     duration_ms: None,
+                    size: 0,
+                    mtime_ns: 0,
                 })
                 .collect(),
         )

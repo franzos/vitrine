@@ -113,6 +113,15 @@ pub fn insert_scan(tx: &Transaction<'_>, sha256: &Sha256, gps: Option<(f64, f64)
     Ok(())
 }
 
+/// Makes the content pending again unless its scan has coordinates.
+pub fn delete_empty_scan(conn: &Connection, sha256: &Sha256) -> Result<()> {
+    conn.execute(
+        "DELETE FROM geo_scans WHERE sha256 = ?1 AND lat IS NULL",
+        [sha256],
+    )?;
+    Ok(())
+}
+
 /// Refreshes the names of a known place; its id stays, and `None` coordinates keep stored ones.
 pub fn upsert_place(tx: &Transaction<'_>, place: &Place) -> Result<()> {
     let (lat, lon) = place.coords.unzip();
@@ -878,6 +887,28 @@ pub(crate) mod tests {
         );
         let items = event_items(&conn, View::Library).unwrap();
         assert_eq!(events_of(&items, 6 * 3600, &[a]), [a, b]);
+    }
+
+    #[test]
+    fn a_name_dated_photo_is_not_in_the_event_of_the_evening_before() {
+        let (_dir, conn) = temp();
+        let named = dated(
+            &conn,
+            "/a/2020-05-07_00001.jpg",
+            Some([1; 32]),
+            Some("2020-05-07T00:00:00"),
+            Kind::Image,
+        );
+        let evening = dated(
+            &conn,
+            "/a/IMG_1.jpg",
+            Some([2; 32]),
+            Some("2020-05-06T22:00:00"),
+            Kind::Image,
+        );
+        let items = event_items(&conn, View::Library).unwrap();
+        assert_eq!(events_of(&items, 6 * 3600, &[named]), [named]);
+        assert_eq!(events_of(&items, 6 * 3600, &[evening]), [evening]);
     }
 
     #[test]

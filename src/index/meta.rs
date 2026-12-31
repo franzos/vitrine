@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read};
+use std::io::{self, Cursor, Read};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,8 @@ use sha2::Digest;
 
 use super::walk::lowercase_extension;
 use crate::db::Sha256;
-use crate::decode::RAW_EXTENSIONS;
+use crate::decode::{RAW_EXTENSIONS, raf_jpeg, read_exif};
+use crate::slots::Slots;
 use crate::video::VideoMeta;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,9 +64,9 @@ pub(crate) fn sha256(path: &Path, cancel: &AtomicBool) -> io::Result<Option<Sha2
 }
 
 /// The error says why dimensions are unknown; capture time is kept with it, except after a panic.
-pub(crate) fn read(path: &Path) -> (Meta, Option<anyhow::Error>) {
+pub(crate) fn read(path: &Path, slots: &Slots) -> (Meta, Option<anyhow::Error>) {
     // quickraw and the header readers can panic on offsets read from a malformed file
-    panic::catch_unwind(AssertUnwindSafe(|| read_unguarded(path))).unwrap_or_else(|_| {
+    panic::catch_unwind(AssertUnwindSafe(|| read_unguarded(path, slots))).unwrap_or_else(|_| {
         (
             Meta::default(),
             Some(anyhow!("metadata reader panicked on {}", path.display())),
@@ -73,16 +74,14 @@ pub(crate) fn read(path: &Path) -> (Meta, Option<anyhow::Error>) {
     })
 }
 
-fn read_unguarded(path: &Path) -> (Meta, Option<anyhow::Error>) {
-    let exif = File::open(path).ok().and_then(|f| {
-        exif::Reader::new()
-            .read_from_container(&mut BufReader::new(f))
-            .ok()
-    });
+fn read_unguarded(path: &Path, slots: &Slots) -> (Meta, Option<anyhow::Error>) {
+    let exif = read_exif(path).ok();
     let taken_at = exif.as_ref().and_then(taken_at);
     let orientation = exif.as_ref().and_then(orientation).unwrap_or(1);
-    let dimensions = header_dimensions(path, orientation)
-        .or_else(|_| crate::decode::decode(path).map(|image| image.dimensions()));
+    let dimensions = header_dimensions(path, orientation).or_else(|_| {
+        let _slot = slots.acquire();
+        crate::decode::decode(path).map(|image| image.dimensions())
+    });
     match dimensions {
         Ok(dimensions) => (
             Meta {
@@ -115,18 +114,24 @@ fn header_dimensions(path: &Path, orientation: u32) -> Result<(u32, u32)> {
             return Ok((handle.width(), handle.height()));
         }
         "jxl" => {
-            let image = jxl_oxide::JxlImage::builder()
+            let image = crate::decode::jxl_builder()
                 .open(path)
                 .map_err(|e| anyhow!("{e}"))?;
             return Ok((image.width(), image.height()));
         }
         e if RAW_EXTENSIONS.contains(&e) => {
-            let data = std::fs::read(path)?;
-            let (preview, _) = quickraw::Export::export_thumbnail_data(&data)?;
-            ImageReader::new(Cursor::new(preview))
-                .with_guessed_format()?
-                .into_dimensions()
-                .context("embedded preview")?
+            let dimensions = |preview: &[u8]| -> Result<(u32, u32)> {
+                ImageReader::new(Cursor::new(preview))
+                    .with_guessed_format()?
+                    .into_dimensions()
+                    .context("embedded preview")
+            };
+            if let Some(jpeg) = raf_jpeg(path)? {
+                dimensions(&jpeg)?
+            } else {
+                let data = std::fs::read(path)?;
+                dimensions(quickraw::Export::export_thumbnail_data(&data)?.0)?
+            }
         }
         _ => ImageReader::open(path)?
             .with_guessed_format()?
@@ -263,12 +268,35 @@ pub(crate) mod exif_jpeg {
     }
 }
 
+/// A Fujifilm RAF around `jpeg`, with zeros for the sensor data.
+#[cfg(test)]
+pub(crate) fn raf(jpeg: &[u8]) -> Vec<u8> {
+    const JPEG_AT: u32 = 148;
+    let length = u32::try_from(jpeg.len()).unwrap();
+    let end = JPEG_AT + length;
+    let mut raf = b"FUJIFILMCCD-RAW 0201FF383501X-T3".to_vec();
+    raf.resize(60, 0);
+    raf.extend(b"0100");
+    raf.resize(84, 0);
+    for field in [JPEG_AT, length, end, 64, end + 64, 4096] {
+        raf.extend(field.to_be_bytes());
+    }
+    raf.resize(148, 0);
+    raf.extend(jpeg);
+    raf.resize(raf.len() + 64 + 4096, 0);
+    raf
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     use super::exif_jpeg::{self, Value};
     use super::*;
+    use crate::decode::decode;
 
     const FIXTURES: &[(&str, (u32, u32))] = &[
         ("jpeg.jpg", (64, 48)),
@@ -293,7 +321,7 @@ mod tests {
     #[test]
     fn header_dimensions_match_decoded_orientation() {
         for (name, dimensions) in FIXTURES {
-            let (meta, error) = read(&fixture(name));
+            let (meta, error) = read(&fixture(name), &Slots::new(1));
             assert!(error.is_none(), "{name}: {error:?}");
             assert_eq!(meta.dimensions, Some(*dimensions), "{name}");
         }
@@ -303,11 +331,7 @@ mod tests {
     fn every_fixture_has_a_readable_header() {
         for (name, _) in FIXTURES {
             let path = fixture(name);
-            let exif = File::open(&path).ok().and_then(|f| {
-                exif::Reader::new()
-                    .read_from_container(&mut BufReader::new(f))
-                    .ok()
-            });
+            let exif = read_exif(&path).ok();
             let orientation = exif.as_ref().and_then(orientation).unwrap_or(1);
             header_dimensions(&path, orientation).unwrap_or_else(|e| panic!("{name}: {e:#}"));
         }
@@ -325,13 +349,84 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("taken.jpg");
         std::fs::write(&path, taken(b"2024:05:01 10:11:12\0")).unwrap();
-        let (meta, error) = read(&path);
+        let (meta, error) = read(&path, &Slots::new(1));
         assert!(error.is_none(), "{error:?}");
         assert_eq!(meta.taken_at.as_deref(), Some("2024-05-01T10:11:12"));
         assert_eq!(meta.dimensions, Some((64, 48)));
 
         std::fs::write(&path, taken(b"0000:00:00 00:00:00\0")).unwrap();
-        assert_eq!(read(&path).0.taken_at, None);
+        assert_eq!(read(&path, &Slots::new(1)).0.taken_at, None);
+    }
+
+    #[test]
+    fn raf_decodes_upright() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rotated.raf");
+        let jpeg = std::fs::read(fixture("orientation-6.jpg")).unwrap();
+        std::fs::write(&path, raf(&jpeg)).unwrap();
+        let mut upright = image::load_from_memory(&jpeg).unwrap();
+        upright.apply_orientation(image::metadata::Orientation::Rotate90);
+        let decoded = decode(&path).unwrap();
+        assert_eq!(decoded.dimensions(), (48, 64));
+        assert!(decoded == upright);
+    }
+
+    #[test]
+    fn raf_meta_comes_from_its_embedded_jpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.raf");
+        let jpeg = std::fs::read(fixture("orientation-6.jpg")).unwrap();
+        std::fs::write(&path, raf(&jpeg)).unwrap();
+        let (meta, error) = read(&path, &Slots::new(1));
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(meta.dimensions, Some((48, 64)));
+        assert_eq!(header_dimensions(&path, 6).unwrap(), (48, 64));
+
+        std::fs::write(&path, raf(&taken(b"2024:05:01 10:11:12\0"))).unwrap();
+        let (meta, error) = read(&path, &Slots::new(1));
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(meta.taken_at.as_deref(), Some("2024-05-01T10:11:12"));
+        assert_eq!(meta.dimensions, Some((64, 48)));
+    }
+
+    #[test]
+    fn malformed_raf_is_an_error_without_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = raf(&taken(b"2024:05:01 10:11:12\0"));
+        let mut long = whole.clone();
+        long[88..92].fill(0xFF);
+        let mut hostile = whole.clone();
+        hostile[84..92].fill(0xFF);
+        for (name, bytes) in [
+            ("header.raf", &whole[..90]),
+            ("cut.raf", &whole[..500]),
+            ("long.raf", &long),
+            ("hostile.raf", &hostile),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let error = decode(&path).expect_err(name);
+            assert!(!format!("{error:#}").contains("panicked"), "{error:#}");
+            let (meta, error) = read(&path, &Slots::new(1));
+            assert_eq!(meta, Meta::default(), "{name}");
+            let error = error.expect(name);
+            assert!(!format!("{error:#}").contains("panicked"), "{error:#}");
+            let error = raf_jpeg(&path).expect_err(name);
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{name}");
+        }
+    }
+
+    #[test]
+    fn oversized_raf_preview_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.raf");
+        let jpeg = crate::decode::tests::huge_progressive_jpeg();
+        std::fs::write(&path, raf(&jpeg)).unwrap();
+        let error = decode(&path).map(|_| ()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("16000x16000 is larger than the decode limit"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -339,9 +434,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.jpg");
         std::fs::write(&path, b"not an image").unwrap();
-        let (meta, error) = read(&path);
+        let (meta, error) = read(&path, &Slots::new(1));
         assert_eq!(meta, Meta::default());
         assert!(error.is_some());
+    }
+
+    #[test]
+    fn full_decode_waits_for_a_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.jpg");
+        std::fs::copy(fixture("jxl.jxl"), &path).unwrap();
+        let slots = Slots::new(1);
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|s| {
+            let held = slots.acquire();
+            s.spawn(|| tx.send(read(&path, &slots)));
+            let early = rx.recv_timeout(Duration::from_millis(500));
+            assert!(early.is_err(), "decoded without a slot: {early:?}");
+            drop(held);
+            let (meta, error) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(meta.dimensions, Some((74, 58)));
+        });
     }
 
     #[test]

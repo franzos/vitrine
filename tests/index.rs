@@ -613,25 +613,56 @@ fn index_error_is_kept_until_the_file_indexes_cleanly() {
 }
 
 #[test]
+fn failed_files_are_read_again_only_with_the_flag() {
+    let env = Env::new(true);
+    env.index(&[]);
+    let changed = env
+        .catalog()
+        .execute(
+            "UPDATE images SET error = 'injected', width = NULL WHERE path = ?1",
+            [env.tree.join("2024/jpeg.jpg").to_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+
+    let run = env.index(&[]);
+    assert_eq!(count(&run, "hashed"), 0);
+    let (_, error) = env.curation("2024/jpeg.jpg");
+    assert_eq!(error.as_deref(), Some("injected"));
+
+    let run = env.index(&["--retry-errors"]);
+    assert_eq!((count(&run, "hashed"), count(&run, "changed")), (1, 1));
+    assert_eq!(env.curation("2024/jpeg.jpg"), (None, None));
+    assert!(env.row("2024/jpeg.jpg").unwrap().width.is_some());
+}
+
+#[test]
 fn rows_without_dimensions_are_reread_after_migrating_to_v11() {
     let env = Env::new(true);
     fs::write(env.tree.join("2024/broken.jpg"), b"not an image").unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gps.jpg"),
+        env.tree.join("2024/gps.jpg"),
+    )
+    .unwrap();
     env.index(&[]);
-    let jpeg = env.tree.join("2024/jpeg.jpg");
+    let gps = env.tree.join("2024/gps.jpg");
     // the v10 schema: the same tables without the curation columns
     env.catalog()
         .execute_batch(&format!(
             "UPDATE images SET width = NULL, height = NULL WHERE path = '{}';
+             UPDATE geo_scans SET lat = NULL, lon = NULL;
              ALTER TABLE images DROP COLUMN hidden_at;
              ALTER TABLE images DROP COLUMN error;
              PRAGMA user_version = 10;",
-            jpeg.display()
+            gps.display()
         ))
         .unwrap();
 
     let run = env.index(&[]);
     assert_eq!((count(&run, "hashed"), count(&run, "changed")), (2, 2));
-    let row = env.row("2024/jpeg.jpg").unwrap();
+    assert_eq!(count(&run, "gps found"), 1);
+    let row = env.row("2024/gps.jpg").unwrap();
     assert!(row.width.is_some() && row.height.is_some());
     assert!(env.curation("2024/broken.jpg").1.is_some());
 

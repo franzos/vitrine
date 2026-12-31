@@ -11,7 +11,7 @@ use rusqlite::Connection;
 
 use super::basemap::NaturalEarth;
 use super::confirm::{Answer, Confirm};
-use super::deleting::{Deleting, Finished};
+use super::deleting::{self, Deleting, Finished};
 use super::filter_bar::{FilterBar, PlaceOptions};
 use super::grid::{Action, Grid, MAX_TILE, MIN_TILE};
 use super::indexing::{Indexing, Update};
@@ -30,11 +30,13 @@ use crate::catalog::view::View;
 use crate::catalog::{self, filter};
 use crate::config::{self, Paths};
 use crate::db::{self, Sha256};
+use crate::delete::Outcome;
 use crate::faces::fetch::MODEL_NAME;
 use crate::geo::events::events_of;
 use crate::geo::{GeoDb, Place};
 use crate::index::IndexEvent;
 use crate::nav::{NavSet, Selection};
+use crate::thumbs;
 
 const MAX_WORKERS: usize = 4;
 /// Shortest gap between catalog re-reads while an index run streams changes.
@@ -55,6 +57,15 @@ struct Suggestion {
 enum MainView {
     Grid,
     Map,
+}
+
+/// What an edit wrote, which decides what is read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Touched {
+    PersonName,
+    Faces,
+    Locations,
+    Everything,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,7 +300,11 @@ impl VitrineApp {
     }
 
     fn edit(&mut self, edit: &Edit) {
-        self.write(|conn| edit.apply(conn));
+        let touched = match edit {
+            Edit::Rename(..) => Touched::PersonName,
+            _ => Touched::Faces,
+        };
+        self.write(touched, |conn| edit.apply(conn));
     }
 
     /// Writes `pick` to every hash in one transaction; `false` when nothing was written.
@@ -299,7 +314,7 @@ impl VitrineApp {
             return false;
         }
         let set_at = db::now_ms();
-        self.write(|conn| {
+        self.write(Touched::Locations, |conn| {
             let tx = conn.transaction()?;
             for sha256 in shas {
                 match pick {
@@ -316,7 +331,9 @@ impl VitrineApp {
     /// Hides `ids`, or unhides them with `hide` false.
     fn set_hidden(&mut self, ids: &[ImageId], hide: bool) {
         let hidden_at = hide.then(db::now_ms);
-        self.write(|conn| catalog::images::set_hidden(conn, ids, hidden_at));
+        self.write(Touched::Everything, |conn| {
+            catalog::images::set_hidden(conn, ids, hidden_at)
+        });
     }
 
     fn target_ids(&self) -> Vec<ImageId> {
@@ -331,7 +348,7 @@ impl VitrineApp {
         match action {
             Action::Hide => self.set_hidden(&self.target_ids(), true),
             Action::Unhide => self.set_hidden(&self.target_ids(), false),
-            Action::Delete => self.ask_delete(self.target_ids()),
+            Action::Delete => self.ask_delete(self.targets().into_iter().cloned().collect()),
             Action::Open(_) => {}
         }
     }
@@ -356,9 +373,9 @@ impl VitrineApp {
     }
 
     /// A no-op while the dialog is open, so a held Delete key doesn't rebuild it.
-    fn ask_delete(&mut self, ids: Vec<ImageId>) {
-        if self.confirm.is_none() && self.can_delete() && !ids.is_empty() {
-            self.confirm = Some(Confirm::new(ids, &self.delete));
+    fn ask_delete(&mut self, shown: Vec<Entry>) {
+        if self.confirm.is_none() && self.can_delete() && !shown.is_empty() {
+            self.confirm = Some(Confirm::new(shown, &self.delete));
         }
     }
 
@@ -371,14 +388,14 @@ impl VitrineApp {
             Some(Answer::Cancel) => self.confirm = None,
             Some(Answer::Delete) => {
                 if let Some(confirm) = self.confirm.take() {
-                    self.start_delete(&confirm.ids, ctx);
+                    self.start_delete(&confirm.shown, ctx);
                 }
             }
         }
     }
 
-    /// Deletes the files of the active rows among `ids` on a background thread.
-    fn start_delete(&mut self, ids: &[ImageId], ctx: &egui::Context) {
+    /// Deletes the files of the active rows that still match `shown`, on a background thread.
+    fn start_delete(&mut self, shown: &[Entry], ctx: &egui::Context) {
         if !self.can_delete() {
             self.message = Some("cannot delete while indexing".to_owned());
             return;
@@ -387,41 +404,43 @@ impl VitrineApp {
             self.message = Some("cannot delete before the catalog exists".to_owned());
             return;
         };
-        let mut targets = Vec::with_capacity(ids.len());
-        for &id in ids {
-            match catalog::images::get(conn, id) {
+        let mut targets = Vec::with_capacity(shown.len());
+        let (mut skipped, mut changed) = (0, 0);
+        for entry in shown {
+            match catalog::images::get(conn, entry.id) {
                 Ok(Some(image)) if image.status == Status::Active => {
-                    targets.push((image.id, image.path));
+                    if deleting::is_shown(&image, entry) {
+                        targets.push(image);
+                    } else {
+                        changed += 1;
+                    }
                 }
-                Ok(_) => {}
+                Ok(_) => skipped += 1,
                 Err(e) => {
                     self.message = Some(format!("cannot read the images to delete: {e}"));
                     return;
                 }
             }
         }
-        let skipped = ids.len() - targets.len();
         if targets.is_empty() {
-            self.message = Some(format!("0 deleted, {skipped} skipped"));
+            let outcome = Outcome::default();
+            self.message = Some(deleting::summary(0, skipped, changed, &outcome));
             return;
         }
-        match Deleting::start(self.delete.clone(), targets, skipped, ctx.clone()) {
+        match Deleting::start(self.delete.clone(), targets, skipped, changed, ctx.clone()) {
             Ok(deleting) => self.deleting = Some(deleting),
             Err(e) => self.message = Some(format!("cannot start deleting: {e}")),
         }
     }
 
-    /// Marks the rows whose file is gone missing; the viewer moves on from a deleted image.
+    /// Marks the rows whose file is gone missing and removes thumbnails no active row uses; the viewer moves on from a deleted image.
     fn poll_deleting(&mut self) {
         let Some(finished) = self.deleting.as_ref().and_then(Deleting::poll) else {
             return;
         };
         self.deleting = None;
-        let gone = match finished {
-            Finished::Done { gone, summary } => {
-                self.message = Some(summary);
-                gone
-            }
+        let (gone, summary) = match finished {
+            Finished::Done { gone, summary } => (gone, summary),
             Finished::Stopped => {
                 self.message =
                     Some("delete stopped unexpectedly; some files may be gone".to_owned());
@@ -429,11 +448,27 @@ impl VitrineApp {
             }
         };
         if gone.is_empty() {
+            self.message = Some(summary);
             return;
         }
         let current_gone =
             self.viewer.is_open() && self.nav.current().is_some_and(|e| gone.contains(&e.id));
-        self.write(|conn| catalog::images::set_status_many(conn, &gone, Status::Missing));
+        let orphaned = self.write(Touched::Everything, |conn| {
+            catalog::images::set_status_many(conn, &gone, Status::Missing)?;
+            catalog::images::orphaned(conn, &gone)
+        });
+        let error = match orphaned {
+            Some(shas) => thumbs::open(&self.paths.thumbs_db())
+                .and_then(|mut conn| thumbs::remove(&mut conn, &shas))
+                .err()
+                .map(|e| format!("cannot remove thumbnails: {e}")),
+            // `write` left its error there
+            None => self.message.take(),
+        };
+        self.message = Some(match error {
+            Some(error) => format!("{summary}; {error}"),
+            None => summary,
+        });
         if current_gone && std::mem::take(&mut self.kept) {
             self.nav.remove_current();
         }
@@ -533,7 +568,7 @@ impl VitrineApp {
             return;
         };
         let set_at = db::now_ms();
-        self.write(|conn| {
+        self.write(Touched::Locations, |conn| {
             let tx = conn.transaction()?;
             catalog::geo::apply_event(&tx, &shas, &suggestion.place, set_at)?;
             tx.commit()?;
@@ -606,8 +641,12 @@ impl VitrineApp {
         ui.ctx().request_repaint();
     }
 
-    /// Runs `f` on `writer`, opened on first use, and re-reads the catalog; `None` on failure.
-    fn write<T>(&mut self, f: impl FnOnce(&mut Connection) -> db::Result<T>) -> Option<T> {
+    /// Runs `f` on `writer`, opened on first use, and re-reads what it `touched`; `None` on failure.
+    fn write<T>(
+        &mut self,
+        touched: Touched,
+        f: impl FnOnce(&mut Connection) -> db::Result<T>,
+    ) -> Option<T> {
         let writer = match &mut self.writer {
             Some(writer) => writer,
             None => match catalog::open(&self.paths.catalog_db()) {
@@ -621,7 +660,13 @@ impl VitrineApp {
         let written = f(writer)
             .map_err(|e| self.message = Some(format!("edit failed: {e}")))
             .ok();
-        self.refresh();
+        // a failed re-read may have left any part outdated
+        if touched == Touched::Everything || self.refresh_error.is_some() {
+            self.refresh();
+        } else {
+            self.forget_current();
+            self.refresh_error = self.reread(touched).err();
+        }
         written
     }
 
@@ -698,21 +743,48 @@ impl VitrineApp {
         self.info = Some(InfoData { id, image, faces });
     }
 
-    /// Opens the catalog once it exists.
-    fn refresh(&mut self) {
-        let started = Instant::now();
-        self.stale = false;
-        self.points_stale = true;
+    /// Drops what is cached for the cursor and the selection.
+    fn forget_current(&mut self) {
         self.location = None;
         self.point = None;
         self.info = None;
         self.target_location = None;
-        self.refresh_error = self.reread().err();
+    }
+
+    /// Opens the catalog once it exists.
+    fn refresh(&mut self) {
+        let started = Instant::now();
+        self.stale = false;
+        self.forget_current();
+        self.refresh_error = self.reread(Touched::Everything).err();
         self.refreshed = Instant::now();
         self.refresh_cost = self.refreshed - started;
     }
 
-    fn reread(&mut self) -> Result<(), String> {
+    /// Entries come last, since places and people can drop filters.
+    fn reread(&mut self, touched: Touched) -> Result<(), String> {
+        if touched == Touched::Everything {
+            self.open_databases()?;
+            self.reread_folders()?;
+        }
+        if matches!(touched, Touched::Locations | Touched::Everything) {
+            self.reread_places()?;
+        }
+        let filtered = self.filter_bar.people.len();
+        if touched != Touched::Locations {
+            self.reread_people()?;
+        }
+        // "Unknown faces only" tests for a missing name
+        if touched != Touched::PersonName
+            || self.filter_bar.unknown
+            || self.filter_bar.people.len() != filtered
+        {
+            self.reread_entries()?;
+        }
+        Ok(())
+    }
+
+    fn open_databases(&mut self) -> Result<(), String> {
         if self.geo.is_none() {
             // a broken geo.db shouldn't keep the catalog from loading
             match GeoDb::open(&self.paths.geo_db()) {
@@ -734,6 +806,10 @@ impl VitrineApp {
             drop(catalog::open(&catalog_db).map_err(|e| e.to_string())?);
             self.catalog = Some(catalog::open_read_only(&catalog_db).map_err(|e| e.to_string())?);
         }
+        Ok(())
+    }
+
+    fn reread_folders(&mut self) -> Result<(), String> {
         let Some(conn) = &self.catalog else {
             return Ok(());
         };
@@ -744,27 +820,45 @@ impl VitrineApp {
             folders.push(Folder::build(root, &counts));
         }
         self.folders = folders;
+        Ok(())
+    }
+
+    fn reread_places(&mut self) -> Result<(), String> {
+        let Some(conn) = &self.catalog else {
+            return Ok(());
+        };
         let view = self.filter_bar.view;
         self.recent = catalog::geo::recent(conn, view).map_err(|e| e.to_string())?;
         self.places
             .reload(conn, &mut self.filter_bar.place, view)
-            .map_err(|e| e.to_string())?;
-        if self.faces.enabled {
-            self.model =
-                catalog::faces::model_by_name(conn, MODEL_NAME).map_err(|e| e.to_string())?;
-            match self.model {
-                Some(model) => {
-                    self.people_panel
-                        .reload(conn, model, view)
-                        .map_err(|e| e.to_string())?;
-                    let people = self.people_panel.people();
-                    self.filter_bar
-                        .people
-                        .retain(|id| people.iter().any(|p| p.id == *id && !p.ignored));
-                }
-                None => self.people_panel.clear(),
+            .map_err(|e| e.to_string())
+    }
+
+    fn reread_people(&mut self) -> Result<(), String> {
+        let Some(conn) = self.catalog.as_ref().filter(|_| self.faces.enabled) else {
+            return Ok(());
+        };
+        self.model = catalog::faces::model_by_name(conn, MODEL_NAME).map_err(|e| e.to_string())?;
+        match self.model {
+            Some(model) => {
+                self.people_panel
+                    .reload(conn, model, self.filter_bar.view)
+                    .map_err(|e| e.to_string())?;
+                let people = self.people_panel.people();
+                self.filter_bar
+                    .people
+                    .retain(|id| people.iter().any(|p| p.id == *id && !p.ignored));
             }
+            None => self.people_panel.clear(),
         }
+        Ok(())
+    }
+
+    fn reread_entries(&mut self) -> Result<(), String> {
+        self.points_stale = true;
+        let Some(conn) = &self.catalog else {
+            return Ok(());
+        };
         let Some(folder) = self
             .selected
             .clone()
@@ -790,8 +884,15 @@ impl VitrineApp {
         Ok(())
     }
 
-    /// Waits for a running delete, whose rows an index run would race.
+    /// Indexes again, also trying files, thumbnails and face crops that failed.
     pub fn rescan(&mut self, ctx: &egui::Context) {
+        self.grid.forget_failures();
+        self.people_panel.crops_and_people().0.forget_failures();
+        self.start_index(ctx, true);
+    }
+
+    /// Does nothing during a delete, whose rows an index run would race.
+    fn start_index(&mut self, ctx: &egui::Context, retry_errors: bool) {
         if self.indexing.is_some() || self.deleting.is_some() || self.roots.is_empty() {
             return;
         }
@@ -799,6 +900,7 @@ impl VitrineApp {
             self.paths.clone(),
             self.roots.clone(),
             self.faces.clone(),
+            retry_errors,
             ctx.clone(),
         ) {
             Ok(indexing) => {
@@ -913,7 +1015,7 @@ impl VitrineApp {
     pub fn show(&mut self, ui: &mut egui::Ui, gl: Option<&glow::Context>) {
         if !self.started {
             self.started = true;
-            self.rescan(ui.ctx());
+            self.start_index(ui.ctx(), false);
         }
         self.poll_indexing(ui.ctx());
         self.poll_deleting();
@@ -964,7 +1066,7 @@ impl VitrineApp {
                 Some(viewer::Action::Hide) => self.hide_current(true),
                 Some(viewer::Action::Unhide) => self.hide_current(false),
                 Some(viewer::Action::Delete) => {
-                    let current = self.nav.current().map(|e| e.id);
+                    let current = self.nav.current().cloned();
                     self.ask_delete(current.into_iter().collect());
                 }
                 Some(viewer::Action::OpenPerson(person)) => {
@@ -1418,6 +1520,8 @@ pub fn run(paths: &Paths, roots: &[PathBuf], config: &config::Config) -> anyhow:
         }
         Ok(Box::new(app) as Box<dyn eframe::App>)
     };
+    // eframe creates a missing one with the default mode; a failure here only loses the window state
+    _ = db::create_private_dir(&paths.data_dir);
     eframe::run_native("vitrine", options, Box::new(setup))
         .map_err(|e| anyhow!("cannot open the viewer window: {e}"))
 }
@@ -1492,6 +1596,7 @@ mod tests {
             &fixture.paths,
             std::slice::from_ref(&fixture.tree),
             &config::Faces::default(),
+            false,
             &AtomicBool::new(false),
             |_| {},
         )
@@ -1693,6 +1798,89 @@ mod tests {
             panic!("{:?}", app.progress);
         };
         assert_eq!((stats.added, stats.vanished), (1, 0));
+    }
+
+    #[test]
+    fn gui_only_rescan_retries_failed_files() {
+        let fixture = fixture();
+        let png = fixture.tree.join("a/png.png");
+        let conn = catalog::open(&fixture.paths.catalog_db()).unwrap();
+        conn.execute(
+            "UPDATE images SET error = 'injected' WHERE path = ?1",
+            [png.to_str().unwrap()],
+        )
+        .unwrap();
+        let error = || {
+            let row = catalog::images::get_by_path(&conn, &png).unwrap();
+            row.unwrap().error
+        };
+
+        let mut harness = harness(&fixture);
+        step_until(&mut harness, |app| !app.is_indexing());
+        harness.run_steps(1);
+        assert_eq!(error().as_deref(), Some("injected"));
+
+        // the retry survives waiting for another indexer
+        let lock = IndexLock::acquire(&fixture.paths.index_lock()).unwrap();
+        harness.get_by_label("Rescan").click();
+        step_until(&mut harness, |app| app.progress == Progress::Elsewhere);
+        drop(lock);
+        step_until(&mut harness, |app| !app.is_indexing());
+        assert_eq!(error(), None);
+    }
+
+    #[test]
+    fn gui_rescan_tries_failed_tiles_and_crops_again() {
+        let (fixture, faces) = face_fixture();
+        let face = faces.first_faces[0];
+        let png = fixture.tree.join("a/png.png");
+        let sha256 = sha_of(&fixture, "a/png.png");
+        let conn = catalog::open(&fixture.paths.catalog_db()).unwrap();
+        let crop = catalog::faces::crop(&conn, face).unwrap().unwrap();
+        let set_crop = |crop: &[u8]| {
+            conn.execute(
+                "UPDATE faces SET crop = ?2 WHERE id = ?1",
+                rusqlite::params![face.0, crop],
+            )
+            .unwrap();
+        };
+        let bytes = fs::read(&png).unwrap();
+        let modified = fs::metadata(&png).unwrap().modified().unwrap();
+        // same size and mtime, so indexing sees no change
+        let write_png = |bytes: &[u8]| {
+            fs::write(&png, bytes).unwrap();
+            let file = fs::File::options().write(true).open(&png).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        let thumbs = crate::thumbs::open(&fixture.paths.thumbs_db()).unwrap();
+        thumbs.execute("DELETE FROM thumbs", []).unwrap();
+        drop(thumbs);
+        set_crop(&[0]);
+        write_png(&vec![0; bytes.len()]);
+
+        let mut harness = face_harness(&fixture, true);
+        let ctx = harness.ctx.clone();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // whether the tile and the crop loaded, once both did or failed
+        let load = |app: &mut VitrineApp| loop {
+            let idle = app.grid.pending() == 0;
+            let tiles = app.grid.thumbnails(&ctx, &[(sha256, png.as_path())], 256);
+            let crops = app.people_panel.crops_and_people().0;
+            let crop = crops.get(&ctx, face).is_some();
+            if idle && app.grid.pending() == 0 && (crop || crops.failures() > 0) {
+                return (tiles[0].is_some(), crop);
+            }
+            assert!(Instant::now() < deadline, "still loading");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(load(harness.state_mut()), (false, false));
+        set_crop(&crop);
+        write_png(&bytes);
+        assert_eq!(load(harness.state_mut()), (false, false));
+
+        click(&mut harness, "Rescan");
+        step_until(&mut harness, |app| !app.is_indexing());
+        assert_eq!(load(harness.state_mut()), (true, true));
     }
 
     #[test]
@@ -3012,7 +3200,7 @@ mod tests {
         click_info(&mut harness);
         change_location(&mut harness);
         harness.get_by_label("Place").type_text("lis");
-        harness.run_steps(1);
+        harness.run_steps(2);
         click(&mut harness, LISBON_LABEL);
         harness.get_by_label(prompt);
         click(&mut harness, "Show event");
@@ -3290,6 +3478,28 @@ mod tests {
         assert!(harness.state().viewer.info_open());
         harness.get_by_label("Details");
         assert!(edge(&harness) < full - 200.0, "{} {full}", edge(&harness));
+    }
+
+    #[test]
+    fn gui_info_panel_shows_only_the_date_of_a_photo_dated_by_name() {
+        let fixture = unindexed();
+        let named = fixture.tree.join("a/2020-05-07_00001.png");
+        fs::rename(fixture.tree.join("a/png.png"), named).unwrap();
+        index(&fixture);
+        let conn = catalog::open(&fixture.paths.catalog_db()).unwrap();
+        let timed = catalog::images::get_by_path(&conn, &fixture.tree.join("a/jpeg.jpg"))
+            .unwrap()
+            .unwrap();
+        catalog::images::set_taken_at(&conn, timed.id, "2020-05-07T22:00:00").unwrap();
+
+        let mut harness = face_harness(&fixture, false);
+        open_in_viewer(&mut harness, "2020-05-07_00001.png");
+        click_info(&mut harness);
+        harness.get_by_label("2020-05-07");
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        open_in_viewer(&mut harness, "jpeg.jpg");
+        harness.get_by_label("2020-05-07 22:00:00");
     }
 
     fn mini_map_shown(harness: &Harness<'_, VitrineApp>) -> bool {
@@ -4014,6 +4224,247 @@ mod tests {
         assert!(harness.state().nav().position(id).is_none());
     }
 
+    /// Confirms a delete of `a/jpeg.jpg` after running `change` on its path while the dialog is open; the status text.
+    fn delete_after(fixture: &Fixture, in_viewer: bool, change: impl FnOnce(&Path)) -> String {
+        let script = delete_script(&fixture.paths.home_dir);
+        let mut harness = delete_harness(fixture, &script);
+        if in_viewer {
+            open_in_viewer(&mut harness, "jpeg.jpg");
+        } else {
+            click(&mut harness, "jpeg.jpg");
+        }
+        harness.key_press(egui::Key::Delete);
+        harness.run_steps(4);
+        harness.get_by_label(&format!("Run `{}` on 1 image?", script.display()));
+        change(&fixture.tree.join("a/jpeg.jpg"));
+        click_lowest(&mut harness, "Delete");
+        assert!(harness.state().confirm.is_none());
+        step_until(&mut harness, |app| app.deleting.is_none());
+        harness.state().status()
+    }
+
+    #[test]
+    fn gui_delete_keeps_a_file_rewritten_behind_the_dialog() {
+        let fixture = fixture();
+        let status = delete_after(&fixture, false, |path| fs::write(path, b"other").unwrap());
+        assert_eq!(
+            fs::read(fixture.tree.join("a/jpeg.jpg")).unwrap(),
+            b"other",
+            "{status}"
+        );
+        assert!(
+            status.ends_with("0 deleted, 1 changed on disk (rescan first)"),
+            "{status}"
+        );
+        assert_eq!(status_of(&fixture, "a/jpeg.jpg"), Status::Active);
+    }
+
+    #[test]
+    fn gui_delete_keeps_a_file_reindexed_behind_the_dialog() {
+        for in_viewer in [false, true] {
+            let fixture = fixture();
+            let shown = sha_of(&fixture, "a/jpeg.jpg");
+            let status = delete_after(&fixture, in_viewer, |path| {
+                fs::copy(fixture.tree.join("b/orientation-6.jpg"), path).unwrap();
+                index(&fixture);
+                assert_ne!(sha_of(&fixture, "a/jpeg.jpg"), shown);
+            });
+            assert!(fixture.tree.join("a/jpeg.jpg").exists(), "{status}");
+            assert!(
+                status.ends_with("0 deleted, 1 changed on disk (rescan first)"),
+                "{status}"
+            );
+            assert_eq!(status_of(&fixture, "a/jpeg.jpg"), Status::Active);
+        }
+    }
+
+    #[test]
+    fn gui_delete_keeps_an_unhashed_file_replaced_behind_the_dialog() {
+        let fixture = fixture();
+        let conn = catalog::open(&fixture.paths.catalog_db()).unwrap();
+        conn.execute("UPDATE images SET sha256 = NULL", []).unwrap();
+        let status = delete_after(&fixture, false, |path| {
+            fs::write(path, b"other").unwrap();
+            let meta = fs::metadata(path).unwrap();
+            conn.execute(
+                "UPDATE images SET size = ?2, mtime_ns = ?3 WHERE path = ?1",
+                rusqlite::params![
+                    path.to_str().unwrap(),
+                    meta.len(),
+                    crate::index::walk::mtime_ns(&meta)
+                ],
+            )
+            .unwrap();
+        });
+        assert!(fixture.tree.join("a/jpeg.jpg").exists(), "{status}");
+        assert!(
+            status.ends_with("0 deleted, 1 changed on disk (rescan first)"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn gui_delete_does_not_follow_a_row_to_another_path() {
+        let fixture = fixture();
+        let id = id_of(&fixture, "a/jpeg.jpg");
+        let status = delete_after(&fixture, false, |path| {
+            fs::rename(path, fixture.tree.join("b/moved.jpg")).unwrap();
+            index(&fixture);
+        });
+        assert_eq!(id_of(&fixture, "b/moved.jpg"), id);
+        assert!(fixture.tree.join("b/moved.jpg").exists(), "{status}");
+        assert!(
+            status.ends_with("0 deleted, 1 changed on disk (rescan first)"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn gui_delete_of_a_mixed_selection_takes_only_unchanged_files() {
+        let fixture = fixture();
+        let script = delete_script(&fixture.paths.home_dir);
+        let mut harness = delete_harness(&fixture, &script);
+        for name in ["gif.gif", "webp.webp", "tiff.tif"] {
+            harness
+                .get_by_label(name)
+                .click_modifiers(egui::Modifiers::COMMAND);
+            harness.run_steps(1);
+        }
+        open_confirm(&mut harness, "Delete (3)");
+        let a = fixture.tree.join("a");
+        fs::copy(a.join("png.png"), a.join("tiff.tif")).unwrap();
+        index(&fixture);
+        fs::write(a.join("webp.webp"), b"other").unwrap();
+        click(&mut harness, "Delete");
+        step_until(&mut harness, |app| app.deleting.is_none());
+        let status = harness.state().status();
+        let left = ["gif.gif", "webp.webp", "tiff.tif"].map(|name| a.join(name).exists());
+        assert_eq!(left, [false, true, true], "{status}");
+        assert!(
+            status.ends_with("1 deleted, 2 changed on disk (rescan first)"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn gui_delete_keeps_a_symlink_and_its_target() {
+        let fixture = fixture();
+        // the target has the size and mtime of the row
+        let target = fixture.paths.home_dir.join("target.jpg");
+        let status = delete_after(&fixture, false, |path| {
+            fs::rename(path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, path).unwrap();
+        });
+        let link = fixture.tree.join("a/jpeg.jpg");
+        assert!(link.is_symlink(), "{status}");
+        assert!(target.is_file());
+        assert!(
+            status.ends_with("0 deleted, 1 changed on disk (rescan first)"),
+            "{status}"
+        );
+    }
+
+    #[test]
+    fn gui_delete_of_a_file_already_gone() {
+        let fixture = fixture();
+        let status = delete_after(&fixture, false, |path| fs::remove_file(path).unwrap());
+        assert!(status.ends_with("1 deleted"), "{status}");
+        assert_eq!(status_of(&fixture, "a/jpeg.jpg"), Status::Missing);
+
+        fs::copy(
+            fixture.tree.join("a/png.png"),
+            fixture.tree.join("a/jpeg.jpg"),
+        )
+        .unwrap();
+        index(&fixture);
+        let status = delete_after(&fixture, false, |path| {
+            fs::remove_file(path).unwrap();
+            index(&fixture);
+        });
+        assert!(status.ends_with("0 deleted, 1 skipped"), "{status}");
+    }
+
+    #[test]
+    fn gui_delete_removes_thumbnails_of_content_without_active_rows() {
+        let (fixture, _) = face_fixture();
+        // `gif.gif` stays unique, `webp.webp` has a copy, `tiff.tif` a hidden one
+        let (a, b) = (fixture.tree.join("a"), fixture.tree.join("b"));
+        fs::copy(a.join("webp.webp"), b.join("copy.webp")).unwrap();
+        fs::copy(a.join("tiff.tif"), b.join("copy.tif")).unwrap();
+        index(&fixture);
+        let mut conn = catalog::open(&fixture.paths.catalog_db()).unwrap();
+        let gif = sha_of(&fixture, "a/gif.gif");
+        let webp = sha_of(&fixture, "a/webp.webp");
+        let tiff = sha_of(&fixture, "a/tiff.tif");
+        catalog::images::set_hidden(&conn, &[id_of(&fixture, "b/copy.tif")], Some(1)).unwrap();
+        let tx = conn.transaction().unwrap();
+        catalog::geo::set_manual(&tx, &gif, &paris(None), 1).unwrap();
+        tx.commit().unwrap();
+        let faces = || {
+            let mut stmt = conn
+                .prepare("SELECT id, sha256, person_id FROM faces ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<(i64, db::Sha256, Option<i64>)>>>()
+                .unwrap()
+        };
+        let before = (faces(), location_rows(&fixture));
+        let thumbs = crate::thumbs::open(&fixture.paths.thumbs_db()).unwrap();
+        let buckets = |sha| crate::thumbs::buckets(&thumbs, sha).unwrap();
+        assert_eq!([&gif, &webp, &tiff].map(buckets), [[256, 512]; 3]);
+        let path = a.join("gif.gif");
+        let bytes = fs::read(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let script = delete_script(&fixture.paths.home_dir);
+        let mut harness = delete_harness(&fixture, &script);
+        for name in ["gif.gif", "webp.webp", "tiff.tif"] {
+            harness
+                .get_by_label(name)
+                .click_modifiers(egui::Modifiers::COMMAND);
+            harness.run_steps(1);
+        }
+        open_confirm(&mut harness, "Delete (3)");
+        click(&mut harness, "Delete");
+        step_until(&mut harness, |app| app.deleting.is_none());
+        assert!(harness.state().status().ends_with("3 deleted"));
+        assert_eq!(buckets(&gif), Vec::<u32>::new());
+        assert_eq!([&webp, &tiff].map(buckets), [[256, 512]; 2]);
+        assert_eq!((faces(), location_rows(&fixture)), before);
+        drop(harness);
+
+        fs::write(&path, &bytes).unwrap();
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(modified).unwrap();
+        let stats = index(&fixture).stats;
+        assert_eq!((stats.restored, stats.hashed), (1, 0));
+        assert_eq!(buckets(&gif), Vec::<u32>::new());
+        let mut harness = delete_harness(&fixture, &script);
+        step_until(&mut harness, |_| buckets(&gif) == [256, 512]);
+        let shown = distinct_content(harness.state().nav().entries());
+        assert!(shown.contains(&gif));
+        step_until(&mut harness, |app| app.grid.textures() == shown.len());
+    }
+
+    #[test]
+    fn gui_delete_reports_thumbnails_it_cannot_remove() {
+        let fixture = fixture();
+        crate::thumbs::open(&fixture.paths.thumbs_db())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER keep BEFORE DELETE ON thumbs
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END",
+            )
+            .unwrap();
+        let status = delete_after(&fixture, false, |_| {});
+        assert!(
+            status.ends_with("1 deleted; cannot remove thumbnails: injected"),
+            "{status}"
+        );
+        assert_eq!(status_of(&fixture, "a/jpeg.jpg"), Status::Missing);
+    }
+
     #[test]
     fn points_filter_drops_the_area_and_unused_face_settings() {
         let area = filter::Area {
@@ -4075,7 +4526,7 @@ mod tests {
         );
         let content = distinct_content(app.nav().entries());
         assert!(content.len() > 2);
-        app.write(|conn| {
+        app.write(Touched::Locations, |conn| {
             Ok(conn.execute_batch(
                 "CREATE TEMP TRIGGER second_fails BEFORE INSERT ON main.locations
                  WHEN (SELECT count(*) FROM main.locations) > 0
@@ -4098,5 +4549,329 @@ mod tests {
             .query_row("SELECT count(*) FROM places", [], |r| r.get(0))
             .unwrap();
         assert_eq!(places, 0);
+    }
+
+    /// [`face_fixture`] plus located, hidden and failed images.
+    fn edit_fixture() -> (Fixture, Faces) {
+        let (fixture, faces) = face_fixture();
+        let mut conn = catalog::open(&fixture.paths.catalog_db()).unwrap();
+        let hidden = ["b/heic.heic", "a/gif.gif"].map(|file| id_of(&fixture, file));
+        catalog::images::set_hidden(&conn, &hidden, Some(5)).unwrap();
+        conn.execute(
+            "UPDATE images SET error = 'thumbnail: bad' WHERE id = ?1",
+            [id_of(&fixture, "a/png.png").0],
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        for (set_at, file, place) in [
+            (1, "a/png.png", catalog::geo::tests::place(LISBON, "Lisbon")),
+            (2, "b/heic.heic", catalog::geo::tests::place(PORTO, "Porto")),
+            (3, "a/jpeg.jpg", paris(Some((48.85, 2.35)))),
+        ] {
+            catalog::geo::set_manual(&tx, &sha_of(&fixture, file), &place, set_at).unwrap();
+        }
+        tx.commit().unwrap();
+        (fixture, faces)
+    }
+
+    fn face_app(fixture: &Fixture, paths: &Paths) -> VitrineApp {
+        let mut config = config::Config::default();
+        config.faces.enabled = true;
+        let mut app = VitrineApp::new(paths, std::slice::from_ref(&fixture.tree), &config);
+        app.started = true;
+        app
+    }
+
+    /// What the app shows from the catalog, by name.
+    fn read_state(app: &mut VitrineApp) -> Vec<(&'static str, String)> {
+        app.load_location();
+        app.load_info();
+        app.load_target_location();
+        // edits made at different times store different timestamps
+        let info = app.info.as_ref().map(|i| {
+            let mut image = i.image.clone();
+            image.hidden_at = image.hidden_at.map(|_| 0);
+            (image, &i.faces)
+        });
+        vec![
+            ("folders", format!("{:?}", app.folders)),
+            ("places", format!("{:?}", app.places)),
+            ("recent", format!("{:?}", app.recent)),
+            ("people", format!("{:?}", app.people_panel.people())),
+            (
+                "open person",
+                format!(
+                    "{:?} {:?}",
+                    app.people_panel.opened(),
+                    app.people_panel.opened_faces()
+                ),
+            ),
+            ("filters", format!("{:?}", app.filter_bar)),
+            ("entries", format!("{:?}", app.nav)),
+            ("selection", format!("{:?}", app.selection)),
+            ("kept", format!("{:?}", app.kept)),
+            ("info", format!("{info:?}")),
+            ("location", format!("{:?} {:?}", app.location, app.point)),
+            ("target location", format!("{:?}", app.target_location)),
+        ]
+    }
+
+    #[test]
+    fn edits_reload_what_a_full_refresh_would() {
+        type SetFilter = fn(&mut FilterBar, &Faces);
+        type Apply = fn(&mut VitrineApp, &Faces);
+
+        /// The second person's face on the cursor's image.
+        fn face(app: &VitrineApp, faces: &Faces) -> crate::catalog::faces::FaceId {
+            let on_heic = app.nav.current().unwrap().path.ends_with("heic.heic");
+            faces.second_faces[usize::from(on_heic)]
+        }
+        fn locate(app: &mut VitrineApp, pick: &Pick) {
+            let current = Vec::from_iter(app.nav.current().cloned());
+            app.locate_event(pick, &current);
+        }
+
+        let filters: [(&str, SetFilter); 6] = [
+            ("no filter", |_, _| {}),
+            ("person", |bar, faces| bar.toggle(faces.second)),
+            ("unknown faces", |bar, _| bar.unknown = true),
+            ("place", |bar, _| bar.place.country = Some("PT".to_owned())),
+            ("hidden", |bar, _| bar.view = View::Hidden),
+            ("defect", |bar, _| bar.view = View::Defect),
+        ];
+        let edits: [(&str, Apply); 13] = [
+            ("rename", |app, faces| {
+                app.edit(&Edit::Rename(faces.first, Some("Ada".to_owned())));
+            }),
+            ("merge", |app, faces| {
+                app.edit(&Edit::Merge {
+                    from: faces.second,
+                    into: faces.first,
+                });
+            }),
+            ("ignore", |app, faces| {
+                app.edit(&Edit::Ignore(faces.second, true));
+            }),
+            ("unassign", |app, faces| {
+                app.edit(&Edit::Unassign(face(app, faces)));
+            }),
+            ("not a face", |app, faces| {
+                app.edit(&Edit::NotAFace(face(app, faces)));
+            }),
+            ("assign", |app, faces| {
+                app.edit(&Edit::Assign(face(app, faces), faces.first));
+            }),
+            ("name face", |app, faces| {
+                app.edit(&Edit::NameFace(face(app, faces), "Bea".to_owned()));
+            }),
+            ("ignore face", |app, faces| {
+                app.edit(&Edit::IgnoreFace(face(app, faces)));
+            }),
+            ("set location", |app, _| {
+                locate(app, &Pick::Set(paris(Some((48.85, 2.35)))));
+            }),
+            ("remove location", |app, _| locate(app, &Pick::Clear)),
+            ("apply to event", |app, _| {
+                let conn = app.catalog.as_ref().unwrap();
+                let webp = app.roots[0].join("a/webp.webp");
+                let webp = catalog::images::get_by_path(conn, &webp).unwrap().unwrap();
+                app.suggestion = Some(Suggestion {
+                    place: catalog::geo::tests::place(PORTO, "Porto"),
+                    members: vec![webp.id],
+                    unlocated: 1,
+                    shown: false,
+                });
+                app.apply_suggestion(None);
+            }),
+            ("hide or unhide", |app, _| {
+                let hide = app.filter_bar.view != View::Hidden;
+                app.set_hidden(&[app.nav.current().unwrap().id], hide);
+            }),
+            ("delete", |app, _| {
+                app.delete = config::Delete {
+                    mode: config::DeleteMode::Command,
+                    command: vec!["rm".to_owned(), "-f".to_owned()],
+                };
+                let current = Vec::from_iter(app.nav.current().cloned());
+                app.start_delete(&current, &egui::Context::default());
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while app.deleting.is_some() {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                    app.poll_deleting();
+                }
+            }),
+        ];
+
+        let (fixture, faces) = edit_fixture();
+        let template = fixture.paths.home_dir.join("template.db");
+        catalog::open(&fixture.paths.catalog_db())
+            .unwrap()
+            .execute("VACUUM INTO ?1", [template.to_str().unwrap()])
+            .unwrap();
+        // the state before and after the edit, in an app of its own
+        let edited = |set_filter: SetFilter, apply: Apply, in_viewer: bool, full: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = paths_in(dir.path());
+            fs::create_dir_all(&paths.data_dir).unwrap();
+            fs::copy(&template, paths.catalog_db()).unwrap();
+            let mut app = face_app(&fixture, &paths);
+            set_filter(&mut app.filter_bar, &faces);
+            app.refresh();
+            let image = if app.filter_bar.view == View::Hidden {
+                "heic.heic"
+            } else {
+                "png.png"
+            };
+            let entries = app.nav.entries();
+            let at = entries.iter().position(|e| e.path.ends_with(image));
+            app.nav.set_cursor(at.unwrap());
+            if in_viewer {
+                app.viewer.open();
+                app.viewer.open_info();
+            } else {
+                app.selection.select_all(&app.nav);
+            }
+
+            let conn = app.catalog.as_ref().unwrap();
+            app.people_panel.open(conn, faces.second);
+
+            let before = read_state(&mut app);
+            if full {
+                app.refresh_error = Some(String::new());
+            }
+            apply(&mut app, &faces);
+            (before, read_state(&mut app))
+        };
+        let differences = |filter: &str, set_filter: SetFilter, edit: &str, apply: Apply| {
+            let mut wrong = Vec::new();
+            for in_viewer in [false, true] {
+                let (_, partial) = edited(set_filter, apply, in_viewer, false);
+                let (before, full) = edited(set_filter, apply, in_viewer, true);
+                if filter == "no filter" {
+                    assert_ne!(before, full, "{edit} changes nothing");
+                }
+                for ((part, partial), (_, full)) in partial.iter().zip(&full) {
+                    if partial != full {
+                        wrong.push(format!("{edit}, {filter}, viewer {in_viewer}: {part}"));
+                    }
+                }
+            }
+            wrong
+        };
+        let wrong: Vec<String> = thread::scope(|scope| {
+            let runs: Vec<_> = filters
+                .iter()
+                .map(|&(filter, set_filter)| {
+                    let (edits, differences) = (&edits, &differences);
+                    scope.spawn(move || {
+                        edits
+                            .iter()
+                            .flat_map(|&(edit, apply)| differences(filter, set_filter, edit, apply))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        });
+        assert!(wrong.is_empty(), "not reloaded:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn gui_renaming_a_person_leaves_the_folder_counts() {
+        let (fixture, _) = face_fixture();
+        let mut harness = face_harness(&fixture, true);
+        click(&mut harness, "unnamed #1 (2)");
+        let conn = catalog::open(&fixture.paths.catalog_db()).unwrap();
+        let webp = id_of(&fixture, "a/webp.webp");
+        catalog::images::set_status(&conn, webp, Status::Missing).unwrap();
+
+        harness.get_by_label("Name").focus();
+        harness.run_steps(1);
+        harness.get_by_label("Name").type_text("Ada");
+        harness.run_steps(1);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(2);
+        let app = harness.state();
+        assert_eq!(app.people_panel.people()[0].name.as_deref(), Some("Ada"));
+        harness.get_by_label(&format!("a ({})", A.len()));
+
+        harness.state_mut().refresh();
+        harness.run_steps(2);
+        harness.get_by_label(&format!("a ({})", A.len() - 1));
+    }
+
+    #[test]
+    fn edits_leave_a_pending_index_refresh_due() {
+        let (fixture, faces) = face_fixture();
+        let mut app = face_app(&fixture, &fixture.paths);
+        let refreshed = app.refreshed;
+        app.stale = true;
+        app.edit(&Edit::Rename(faces.first, Some("Ada".to_owned())));
+        app.edit(&Edit::Ignore(faces.second, true));
+        let current = [app.nav.entries()[0].clone()];
+        app.locate_event(&Pick::Clear, &current);
+        assert!(app.stale);
+        assert_eq!(app.refreshed, refreshed);
+    }
+
+    #[test]
+    fn an_edit_after_a_failed_refresh_reads_everything() {
+        let (fixture, faces) = face_fixture();
+        let mut app = face_app(&fixture, &fixture.paths);
+        app.folders.clear();
+        app.refresh_error = Some("disk I/O error".to_owned());
+        app.edit(&Edit::Rename(faces.first, Some("Ada".to_owned())));
+        assert_eq!(app.refresh_error, None);
+        assert_eq!(app.folders.len(), 1);
+    }
+
+    #[test]
+    fn renaming_reloads_entries_when_a_filtered_person_is_gone() {
+        let (fixture, faces) = face_fixture();
+        let mut app = face_app(&fixture, &fixture.paths);
+        app.filter_bar.toggle(faces.second);
+        app.apply_filter();
+        assert_eq!(file_names(&app), ["a/png.png", "b/heic.heic"]);
+        let conn = catalog::open(&fixture.paths.catalog_db()).unwrap();
+        catalog::people::delete(&conn, faces.second).unwrap();
+        app.edit(&Edit::Rename(faces.first, Some("Ada".to_owned())));
+        assert!(app.filter_bar.people.is_empty());
+        assert_eq!(app.nav.len(), A.len() + B.len() + 1);
+    }
+
+    #[test]
+    fn gui_map_shows_the_points_after_an_edit_in_the_grid() {
+        let fixture = map_fixture();
+        gazetteer(&fixture.paths);
+        let lisbon = id_of(&fixture, "lisbon/gps.jpg");
+        let paris = id_of(&fixture, "paris/jpeg.jpg");
+        let mut harness = face_harness(&fixture, false);
+        click(&mut harness, "Map");
+        assert!(harness.state().map.cluster_pos(paris).is_some());
+        click(&mut harness, "Grid");
+        click(&mut harness, "jpeg.jpg");
+        click(&mut harness, "Set location");
+        click(&mut harness, "Remove location");
+        assert_eq!(located(&fixture, "paris/jpeg.jpg"), manual(None));
+        click(&mut harness, "Map");
+        let map = &harness.state().map;
+        assert!(map.cluster_pos(lisbon).is_some());
+        assert!(map.cluster_pos(paris).is_none());
+    }
+
+    #[test]
+    fn gui_map_follows_a_rename_under_unknown_faces_only() {
+        let (fixture, faces) = edit_fixture();
+        let jpeg = id_of(&fixture, "a/jpeg.jpg");
+        let mut harness = face_harness(&fixture, true);
+        click(&mut harness, "Unknown faces only");
+        click(&mut harness, "Map");
+        assert!(harness.state().map.cluster_pos(jpeg).is_some());
+        let app = harness.state_mut();
+        app.edit(&Edit::Rename(faces.first, Some("Ada".to_owned())));
+        assert!(!app.points_stale);
+        harness.run_steps(1);
+        assert!(harness.state().map.cluster_pos(jpeg).is_none());
     }
 }

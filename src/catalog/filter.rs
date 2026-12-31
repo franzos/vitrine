@@ -102,7 +102,7 @@ fn entries_sql(folder: &Path, filter: &Filter) -> Result<(String, Vec<Value>)> {
     let (from, params) = base(folder, filter, false)?;
     Ok((
         format!(
-            "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms {from} ORDER BY {ENTRY_ORDER}"
+            "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms, i.size, i.mtime_ns {from} ORDER BY {ENTRY_ORDER}"
         ),
         params,
     ))
@@ -750,7 +750,7 @@ mod tests {
         let old = |folder: &str, filter: &Filter| {
             let (lower, upper) = prefix_range(folder);
             let mut sql = format!(
-                "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms FROM images i
+                "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms, i.size, i.mtime_ns FROM images i
          WHERE i.path >= ? AND i.path < ? AND {}",
                 View::Library.sql()
             );

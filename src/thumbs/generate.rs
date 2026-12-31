@@ -195,6 +195,7 @@ fn embedded_thumbnail<'e>(data: &[u8], exif: &'e exif::Exif) -> Option<(&'e [u8]
 /// Decodes `data` at the smallest DCT scale whose longest side is still at least `target`.
 fn decode_jpeg(data: &[u8], target: u32) -> anyhow::Result<RgbImage> {
     let mut decompressor = Decompressor::new()?;
+    decompressor.set_max_memory(Some(crate::decode::JPEG_MEMORY))?;
     let header = decompressor.read_header(data)?;
     let longest = header.width.max(header.height);
     let target = usize::try_from(target)?;
@@ -404,6 +405,12 @@ mod tests {
         assert_eq!(decode_jpeg(&data, 512).unwrap().dimensions(), (512, 384));
         assert_eq!(decode_jpeg(&data, 300).unwrap().dimensions(), (384, 288));
         assert_eq!(decode_jpeg(&data, 2000).unwrap().dimensions(), (1024, 768));
+    }
+
+    #[test]
+    fn dct_scaling_is_limited_in_memory() {
+        let error = decode_jpeg(&crate::decode::tests::huge_progressive_jpeg(), 256).unwrap_err();
+        assert!(format!("{error:#}").contains("limit"), "{error:#}");
     }
 
     #[test]

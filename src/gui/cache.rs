@@ -17,6 +17,11 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         }
     }
 
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        self.evict_to(self.capacity);
+    }
+
     /// Marks `key` as most recently used.
     pub fn get(&mut self, key: &K) -> Option<&V> {
         self.tick += 1;
@@ -29,8 +34,14 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
 
     pub fn insert(&mut self, key: K, value: V) {
         self.tick += 1;
-        if !self.entries.contains_key(&key)
-            && self.entries.len() >= self.capacity
+        if !self.entries.contains_key(&key) {
+            self.evict_to(self.capacity - 1);
+        }
+        self.entries.insert(key, (value, self.tick));
+    }
+
+    fn evict_to(&mut self, len: usize) {
+        while self.entries.len() > len
             && let Some(oldest) = self
                 .entries
                 .iter()
@@ -39,7 +50,11 @@ impl<K: Eq + Hash + Clone, V> Lru<K, V> {
         {
             self.entries.remove(&oldest);
         }
-        self.entries.insert(key, (value, self.tick));
+    }
+
+    #[cfg(test)]
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     #[cfg(test)]
@@ -66,5 +81,23 @@ mod tests {
         lru.insert('d', 5);
         assert_eq!(lru.get(&'a'), None);
         assert_eq!(lru.get(&'c'), Some(&4));
+    }
+
+    #[test]
+    fn shrinking_evicts_the_least_recently_used() {
+        let mut lru = Lru::new(4);
+        for (key, value) in [('a', 1), ('b', 2), ('c', 3), ('d', 4)] {
+            lru.insert(key, value);
+        }
+        assert_eq!(lru.get(&'a'), Some(&1));
+        lru.set_capacity(2);
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru.get(&'a'), Some(&1));
+        assert_eq!(lru.get(&'d'), Some(&4));
+        lru.insert('e', 5);
+        assert_eq!(lru.len(), 2);
+        lru.set_capacity(3);
+        lru.insert('f', 6);
+        assert_eq!(lru.len(), 3);
     }
 }

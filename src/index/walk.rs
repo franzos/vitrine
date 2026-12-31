@@ -14,7 +14,7 @@ const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "tif", "tiff", "heic", "heif", "avif", "jxl",
 ];
 
-const VIDEO_EXTENSIONS: &[&str] = &[
+pub(crate) const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "m4v", "mkv", "avi", "webm", "mts", "m2ts", "3gp",
 ];
 
@@ -110,7 +110,7 @@ pub(crate) fn walk(root: &Path, walk: &mut Walk, cancel: &AtomicBool) {
 }
 
 /// Negative before the epoch, 0 when the platform has no mtime.
-fn mtime_ns(meta: &Metadata) -> i64 {
+pub(crate) fn mtime_ns(meta: &Metadata) -> i64 {
     let Ok(modified) = meta.modified() else {
         return 0;
     };

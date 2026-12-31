@@ -8,7 +8,7 @@ use crate::catalog::images::ImageId;
 pub enum When {
     /// Seconds since the Unix epoch of a naive local `taken_at`.
     Timed(i64),
-    /// Days since the Unix epoch of a `YYYY-MM-DD` file name prefix.
+    /// Days since the Unix epoch of a `taken_at` at midnight or a `YYYY-MM-DD` file name prefix.
     Day(i64),
 }
 
@@ -17,8 +17,10 @@ impl When {
     #[must_use]
     pub fn of(taken_at: Option<&str>, stem: &str) -> Option<Self> {
         taken_at
-            .and_then(timed)
-            .map(Self::Timed)
+            .and_then(|at| match at.strip_suffix("T00:00:00") {
+                Some(date) => day(date).map(Self::Day),
+                None => timed(at).map(Self::Timed),
+            })
             .or_else(|| day(stem).map(Self::Day))
     }
 }
@@ -215,6 +217,24 @@ mod tests {
             When::of(Some("2024-02-30T10:11:12"), "2020-05-07_00002"),
             Some(When::Day(days_from_civil(2020, 5, 7)))
         );
+    }
+
+    #[test]
+    fn midnight_is_a_day_without_a_time() {
+        let may_7 = Some(When::Day(days_from_civil(2020, 5, 7)));
+        assert_eq!(When::of(Some("2020-05-07T00:00:00"), "IMG_1234"), may_7);
+        assert_eq!(
+            When::of(Some("2020-05-07T00:00:00"), "2021-01-01_00001"),
+            may_7
+        );
+        assert_eq!(
+            When::of(Some("2024-02-30T00:00:00"), "2020-05-07_00002"),
+            may_7
+        );
+        assert!(matches!(
+            When::of(Some("2020-05-07T00:00:01"), ""),
+            Some(When::Timed(_))
+        ));
     }
 
     #[test]

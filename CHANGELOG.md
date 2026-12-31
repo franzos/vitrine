@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.1.6] - 2026-12-31
+
+### Added
+- Fujifilm RAF files: preview, capture date and location
+- `vitrine index --retry-errors` rereads files that failed before
+
+### Changed
+- "Rescan" also retries failed files and thumbnails
+- Deleting a photo removes its thumbnails
+- Photos dated by file name show no time and group by day
+- Face scanning uses every core
+- New data and cache directories are private to the user
+- Edits and place search no longer stall the window
+
+### Fixed
+- Security: libheif 1.23.7 and other updated dependencies
+- Indexing could freeze, mostly with JPEG XL files
+- Small crafted JPEG, PNG and JPEG XL files could exhaust memory
+- Delete could remove a file other than the one shown
+- One failed file stopped a delete to the trash
+- Hidden photos reappeared after a failed read
+- JPEG XL files with extra channels showed wrong colours
+- Playlists named as videos made ffmpeg open other files
+- Index run failed when the GUI wrote at the same time
+- Blank thumbnails on large screens with small tiles
+
 ## [0.1.5] - 2026-12-16
 
 ### Added

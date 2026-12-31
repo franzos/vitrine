@@ -26,13 +26,14 @@ vitrine                  # open the configured roots
 vitrine ~/Pictures       # open one folder, configured or not
 vitrine index            # index the configured roots, no GUI
 vitrine index ~/Pictures # index one folder
+vitrine index --retry-errors # also reread files that failed before
 vitrine status           # paths, catalog counts, last run's counters
 vitrine geo fetch        # download the GeoNames place names (see Locations below)
 vitrine faces fetch      # download the face models (see the license note below)
 vitrine faces recluster  # regroup faces from scratch, keeping manual edits
 ```
 
-The GUI indexes in the background on start and on "Rescan". Only one indexer runs at a time; if `vitrine index` is busy in a terminal, the GUI waits for it.
+The GUI indexes in the background on start and on "Rescan". Files that couldn't be read are skipped until they change; "Rescan" and `vitrine index --retry-errors` try them again (failed videos only with `ffmpeg` installed). Only one indexer runs at a time; if `vitrine index` is busy in a terminal, the GUI waits for it.
 
 | Key | Action |
 | --- | --- |
@@ -62,7 +63,9 @@ The filter bar starts with three views; the other filters apply inside each:
 
 Hide and Delete act on the selection, else the current image, from the toolbar, the tile's right-click menu or the viewer. Hide is a flag in the catalog: the file stays where it is, and Unhide brings it back. It survives moves, but not new content at the same path.
 
-Delete always asks first. By default it moves the files to the trash (the freedesktop one, so the file manager can restore them); `[delete]` in the config can run a command instead. Afterwards vitrine checks each file on disk: the ones that are gone are marked missing, the rest stay and the status line says why ("2 deleted, 1 failed: ...").
+Delete always asks first. By default it moves the files to the trash (the freedesktop one, so the file manager can restore them); `[delete]` in the config can run a command instead. Afterwards vitrine checks each file on disk: the ones that are gone are marked missing, the rest stay and the status line says why ("2 deleted, 1 failed: ..."). A file that changed on disk since it was shown isn't deleted; rescan first.
+
+Deleting also removes the photo's thumbnails, unless another copy of it is left. Its faces, names and location stay in the catalog, so a photo you restore from the trash still has them after the next index run.
 
 Rerunning the index over an unchanged tree is quick. Moved files keep their thumbnails and faces. Files that disappear are marked missing, not deleted, so an unmounted disk doesn't wipe the names you gave people.
 
@@ -132,7 +135,7 @@ Place data is from [GeoNames](https://www.geonames.org/), licensed [CC BY 4.0](h
 
 **From EXIF:** indexing reads each image's GPS position and resolves it to the nearest place. Positions read before the first `geo fetch` resolve on the next index run. There's no distance cap, so a photo taken at sea gets the nearest town, and one near a border can get the town across it.
 
-**By hand:** in the viewer, the bar at the bottom shows the image's place, marked "(exif)" or "(manual)". Edit searches by name, including alternate names ("Lisboa", "München" and "Munich" all work), and lists recently used places. In the grid, "Set location" applies a place to the selection, or to the image under the cursor.
+**By hand:** in the viewer, "Info" (or `I`) opens a panel with the image's place and whether it came from EXIF or was set manually. "Change location..." searches by name, including alternate names ("Lisboa", "München" and "Munich" all work), lists recently used places and can remove the location. In the grid, "Set location" applies a place to the selection, or to the image under the cursor.
 
 **Events:** after you set a place, vitrine finds the photos taken around the same time (no more than `event_gap_hours` apart, across all folders) and offers to apply the place to those that have none yet. Show event lets you check them first. Photos without an EXIF capture time fall back to a `YYYY-MM-DD` file name prefix, as shelf writes it, and group by day. Nothing changes without your confirmation, and photos that already have a place are left alone.
 
@@ -148,7 +151,7 @@ A place set by hand wins over EXIF, so a photo you set to Porto shows in Porto. 
 
 - **Drag** pans, **scroll** zooms around the pointer, **double-click** zooms in.
 - **Click a cluster** to filter the grid to its area. The filter bar shows it as "Area"; "Remove" or "Clear filters" drops it. Back on the map, the view stays where you left it, with the area outlined.
-- **Show on map** in the viewer's location bar opens the map centred on that image.
+- **Show on map** in the viewer's info panel opens the map centred on that image.
 
 The map works offline. The basemap is [Natural Earth](https://www.naturalearthdata.com/) 1:50m (land, lakes, borders and country names), compiled into the binary. That's enough from the whole world down to a region; zoom in further and the coastlines get coarse (1:50m puts central Lisbon in the Tagus). City names come from `geo.db`; without it, the map works, just without them.
 
@@ -175,7 +178,7 @@ command = ["shelf", "retire", "photos", "--"]
 
 ## Building
 
-Needs Rust 1.95+, libheif 1.23+ and libjpeg-turbo 3 (via pkg-config), and at runtime `ffmpeg`/`ffprobe` for videos. On Guix, the manifest provides all of it:
+Needs Rust 1.95+, libheif 1.23+ (1.23.7 or later recommended, for its security fixes) and libjpeg-turbo 3 (via pkg-config), and at runtime `ffmpeg`/`ffprobe` for videos. On Guix, the manifest provides all of it:
 
 ```bash
 guix shell -m manifest.scm -- cargo build --release

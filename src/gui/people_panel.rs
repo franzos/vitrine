@@ -156,6 +156,11 @@ impl PeoplePanel {
         self.open.as_ref().map(|o| o.id)
     }
 
+    #[cfg(test)]
+    pub fn opened_faces(&self) -> Option<&[FaceId]> {
+        self.open.as_ref().map(|o| o.faces.as_slice())
+    }
+
     /// Closes the open person when it's gone or hidden.
     pub fn reload(
         &mut self,
@@ -375,7 +380,6 @@ impl PeoplePanel {
     }
 }
 
-/// Draws the crop of `face` in a `size` square; empty while loading, failed or `None`.
 /// Button text wrapped to the remaining width, cut with an ellipsis after two lines to fit a fixed row.
 pub(super) fn two_lines(ui: &egui::Ui, text: impl Into<WidgetText>) -> Arc<Galley> {
     let wrapping = TextWrapping {
@@ -393,6 +397,7 @@ pub(super) fn two_lines(ui: &egui::Ui, text: impl Into<WidgetText>) -> Arc<Galle
     )
 }
 
+/// Draws the crop of `face` in a `size` square; empty while loading, failed or `None`.
 pub(super) fn crop(ui: &mut egui::Ui, crops: &mut Crops, face: Option<FaceId>, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let texture = face.and_then(|face| crops.get(ui.ctx(), face));

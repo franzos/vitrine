@@ -9,7 +9,7 @@ use rusqlite::{Connection, Transaction};
 use super::faces::Scan;
 use super::geo;
 use super::meta::{self, Meta};
-use super::{Failure, IndexEvent};
+use super::{Donor, Failure, IndexEvent};
 use crate::catalog::faces::{self, NewFace, Rect};
 use crate::catalog::images::{self, Image, ImageId, Kind, NewImage, Status};
 use crate::catalog::runs::{self, RunStats};
@@ -35,10 +35,12 @@ pub(crate) struct Stored {
     pub mtime_ns: i64,
     pub kind: Kind,
     pub existing: Option<ImageId>,
+    /// The last read of the existing row failed.
+    pub failed: bool,
     pub sha256: Option<Sha256>,
     pub meta: Meta,
-    /// Rows with the same content whose file is gone; a new path takes over the first unclaimed one.
-    pub donors: Vec<(ImageId, PathBuf)>,
+    /// For a new path, rows with the same content whose file is gone; it takes over the first unclaimed one.
+    pub donors: Vec<Donor>,
     pub error: Option<String>,
     pub thumbs: Vec<(u32, Thumb)>,
 }
@@ -53,6 +55,8 @@ pub(crate) struct Writer<'c, F> {
     /// Thumbnail cache; open only when there are files to hash.
     pub thumbs: Option<Connection>,
     claimed: HashSet<ImageId>,
+    /// Failed thumbnails of this run; only one copy of each content is tried.
+    thumbnail_errors: Vec<(Sha256, Kind, String)>,
     cancel: &'c AtomicBool,
 }
 
@@ -71,12 +75,13 @@ impl<'c, F: FnMut(&IndexEvent)> Writer<'c, F> {
             vanished: Vec::new(),
             thumbs: None,
             claimed: HashSet::new(),
+            thumbnail_errors: Vec::new(),
             cancel,
         }
     }
 
-    /// `false` when cancelled; what arrived is committed either way.
-    pub(crate) fn drain(&mut self, initial: Vec<Op>, rx: &Receiver<Op>) -> Result<bool> {
+    /// `false` when cancelled; what arrived is committed either way. Dropping `rx` stops the workers.
+    pub(crate) fn drain(&mut self, initial: Vec<Op>, rx: Receiver<Op>) -> Result<bool> {
         let mut batch = initial;
         let mut deadline = Instant::now() + BATCH_TIME;
         loop {
@@ -89,9 +94,7 @@ impl<'c, F: FnMut(&IndexEvent)> Writer<'c, F> {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if !batch.is_empty() {
-                        self.flush(&mut batch)?;
-                    }
+                    self.flush(&mut batch)?;
                     deadline = Instant::now() + BATCH_TIME;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -100,6 +103,19 @@ impl<'c, F: FnMut(&IndexEvent)> Writer<'c, F> {
         self.flush(&mut batch)?;
         // senders stop early on cancel, so a hang-up doesn't mean everything was sent
         Ok(!self.cancel.load(Ordering::Relaxed))
+    }
+
+    /// Gives the other copies of content whose thumbnail failed the same error.
+    pub(crate) fn copy_thumbnail_errors(&mut self) -> Result<()> {
+        if self.thumbnail_errors.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for (sha256, kind, error) in self.thumbnail_errors.drain(..) {
+            images::copy_error(&tx, &sha256, kind, &error)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Dates undated rows from their file name; the count written.
@@ -151,22 +167,28 @@ impl<'c, F: FnMut(&IndexEvent)> Writer<'c, F> {
             };
             // a scan `nearest` can't place stays unresolved, so paging can't restart from the top
             after = Some(last);
-            let tx = self.conn.transaction()?;
-            let mut resolved = 0;
+            let mut found = Vec::new();
             for (sha256, lat, lon) in &batch {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
                 match gazetteer.nearest(*lat, *lon) {
-                    Ok(Some(place)) => {
-                        let written =
-                            crate::catalog::geo::insert_exif(&tx, sha256, &place, set_at)?;
-                        resolved += u64::from(written);
-                    }
+                    Ok(Some(place)) => found.push((sha256, place)),
                     Ok(None) => {}
                     Err(e) => {
-                        drop(tx);
                         self.fail(geo::failure(path, e));
                         return Ok(true);
                     }
                 }
+            }
+            if found.is_empty() {
+                continue;
+            }
+            let tx = self.conn.transaction()?;
+            let mut resolved = 0;
+            for (sha256, place) in &found {
+                let written = crate::catalog::geo::insert_exif(&tx, sha256, place, set_at)?;
+                resolved += u64::from(written);
             }
             tx.commit()?;
             self.stats.places_resolved += resolved;
@@ -184,20 +206,27 @@ impl<'c, F: FnMut(&IndexEvent)> Writer<'c, F> {
             return Ok(None);
         }
         let ids = crate::catalog::geo::places_without_coords(self.conn)?;
-        let tx = self.conn.transaction()?;
-        let mut written = 0;
+        let mut found = Vec::new();
         for id in ids {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             match gazetteer.coords(id) {
-                Ok(Some((lat, lon))) => {
-                    written += u64::from(crate::catalog::geo::set_place_coords(&tx, id, lat, lon)?);
-                }
+                Ok(Some((lat, lon))) => found.push((id, lat, lon)),
                 Ok(None) => {}
                 Err(e) => {
-                    drop(tx);
                     self.fail(geo::failure(path, e));
                     return Ok(Some(0));
                 }
             }
+        }
+        if found.is_empty() {
+            return Ok(Some(0));
+        }
+        let tx = self.conn.transaction()?;
+        let mut written = 0;
+        for (id, lat, lon) in found {
+            written += u64::from(crate::catalog::geo::set_place_coords(&tx, id, lat, lon)?);
         }
         tx.commit()?;
         Ok(Some(written))
@@ -218,6 +247,9 @@ impl<'c, F: FnMut(&IndexEvent)> Writer<'c, F> {
     }
 
     fn flush(&mut self, batch: &mut Vec<Op>) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
         // thumbnails first: a crash in between leaves unused thumbnails, not rows without them
         if let Some(conn) = &mut self.thumbs {
             let tx = conn.transaction()?;
@@ -245,6 +277,12 @@ impl<'c, F: FnMut(&IndexEvent)> Writer<'c, F> {
                     events.push(IndexEvent::Restored { id, path });
                 }
                 Op::Store(stored) => {
+                    if let (Some(sha256), Some(error)) = (stored.sha256, &stored.error)
+                        && error.starts_with("thumbnail:")
+                    {
+                        self.thumbnail_errors
+                            .push((sha256, stored.kind, error.clone()));
+                    }
                     apply_stored(
                         &tx,
                         stored,
@@ -284,35 +322,36 @@ fn apply_stored(
     if !stored.thumbs.is_empty() {
         stats.thumbnailed += 1;
     }
-    if let Some(error) = &stored.error {
+    let donor = stored.donors.iter().find(|d| !claimed.contains(&d.id));
+    // the metadata is a donor's, so its error still applies
+    let error = donor
+        .or(stored.donors.first())
+        .and_then(|d| d.error.as_deref())
+        .or(stored.error.as_deref());
+    if let Some(error) = error {
         failures.push(Failure {
             path: stored.path.clone(),
-            error: error.clone(),
+            error: error.to_owned(),
         });
         events.push(IndexEvent::Failed {
             path: stored.path.clone(),
-            error: error.clone(),
+            error: error.to_owned(),
         });
     }
-    if stored.existing.is_none()
-        && let Some((id, from)) = stored
-            .donors
-            .into_iter()
-            .find(|(id, _)| !claimed.contains(id))
-    {
+    if let Some(donor) = donor {
         images::relink(
             conn,
-            id,
+            donor.id,
             &stored.path,
             stored.size,
             stored.mtime_ns,
-            stored.error.as_deref(),
+            error,
         )?;
-        claimed.insert(id);
+        claimed.insert(donor.id);
         stats.moved += 1;
         events.push(IndexEvent::Moved {
-            id,
-            from,
+            id: donor.id,
+            from: donor.path.clone(),
             to: stored.path,
         });
         return Ok(());
@@ -336,9 +375,16 @@ fn apply_stored(
             taken_at: taken_at.as_deref(),
             duration_ms: stored.meta.duration_ms,
             codec: stored.meta.codec.as_deref(),
-            error: stored.error.as_deref(),
+            error,
         },
     )?;
+    if stored.failed
+        && error.is_none()
+        && let Some(sha256) = &stored.sha256
+    {
+        faces::delete_empty_scans(conn, sha256)?;
+        crate::catalog::geo::delete_empty_scan(conn, sha256)?;
+    }
     let path = stored.path;
     if stored.existing.is_some() {
         stats.changed += 1;

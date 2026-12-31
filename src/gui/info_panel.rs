@@ -356,10 +356,11 @@ fn details(ui: &mut egui::Ui, image: &Image, size: Option<Vec2>) {
                 ui.add_space(4.0);
             }
             field(ui, "Path", &image.path.display().to_string());
-            let taken = image
-                .taken_at
-                .as_deref()
-                .map_or_else(|| "Not recorded".to_owned(), |t| t.replacen('T', " ", 1));
+            // an exact midnight stands for a date without a time, as in `When::of`
+            let taken = image.taken_at.as_deref().map_or_else(
+                || "Not recorded".to_owned(),
+                |t| t.trim_end_matches("T00:00:00").replacen('T', " ", 1),
+            );
             field(ui, "Date taken", &taken);
             field(ui, "File size", &file_size(image.size));
             if let Some(ms) = image.duration_ms {

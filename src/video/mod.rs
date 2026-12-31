@@ -23,6 +23,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(10);
 const STDERR_CAP: u64 = 2048;
+/// Demuxers of the accepted extensions; a playlist demuxer would open the files a playlist names.
+const FORMATS: &str = "mov,matroska,avi,mpegts";
 const QUICKTIME_DATE: &str = "com.apple.quicktime.creationdate";
 
 static RUNS: Slots = Slots::new(2);
@@ -88,6 +90,8 @@ impl Tools {
             "-show_streams",
             "-select_streams",
             "v:0",
+            "-format_whitelist",
+            FORMATS,
             "-i",
         ]
         .map(OsStr::new);
@@ -142,7 +146,8 @@ impl Tools {
         if let Some(seek) = seek {
             args.extend([OsStr::new("-ss"), OsStr::new(seek)]);
         }
-        args.extend([OsStr::new("-i"), path.as_os_str()]);
+        args.extend(["-format_whitelist", FORMATS, "-i"].map(OsStr::new));
+        args.push(path.as_os_str());
         args.extend(
             [
                 "-map",
@@ -350,6 +355,7 @@ mod tests {
     use jiff::tz::offset;
 
     use super::*;
+    use crate::index::walk::VIDEO_EXTENSIONS;
 
     fn fixture(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -611,5 +617,65 @@ mod tests {
             .frame(&fixture("clip-rotated.mp4"), None, 512, &never)
             .unwrap();
         assert_eq!((rotated.width(), rotated.height()), (56, 72));
+    }
+
+    #[test]
+    fn video_playlists_are_not_opened() {
+        if !tools_present() {
+            return;
+        }
+        let never = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(fixture("clip.mp4"), dir.path().join("clip.mp4")).unwrap();
+        let list = dir.path().join("list.mp4");
+        std::fs::write(&list, "ffconcat version 1.0\nfile clip.mp4\n").unwrap();
+        let probed = Tools::SYSTEM.probe(&list, &never);
+        assert!(matches!(probed, Err(Error::Failed { .. })), "{probed:?}");
+        let frame = Tools::SYSTEM.frame(&list, None, 256, &never);
+        assert!(matches!(frame, Err(Error::Failed { .. })), "{frame:?}");
+    }
+
+    #[test]
+    fn video_accepted_containers_give_metadata_and_a_frame() {
+        if !tools_present() {
+            return;
+        }
+        let never = AtomicBool::new(false);
+        let ffmpeg = |args: &[&OsStr]| run("ffmpeg", args, FRAME_TIMEOUT, &never);
+        let encoders = ffmpeg(&["-hide_banner", "-encoders"].map(OsStr::new)).unwrap();
+        let vp8 = String::from_utf8_lossy(&encoders).contains(" libvpx ");
+        let dir = tempfile::tempdir().unwrap();
+        let clip = fixture("clip.mp4");
+        for &extension in VIDEO_EXTENSIONS {
+            let codec = if extension == "webm" {
+                if !vp8 {
+                    eprintln!("skipping webm: ffmpeg has no libvpx encoder");
+                    continue;
+                }
+                "libvpx"
+            } else {
+                "copy"
+            };
+            let path = dir.path().join("clip").with_extension(extension);
+            let mut args = ["-nostdin", "-v", "error", "-i"].map(OsStr::new).to_vec();
+            args.push(clip.as_os_str());
+            args.extend(["-map", "0:v:0", "-c:v", codec].map(OsStr::new));
+            args.push(path.as_os_str());
+            ffmpeg(&args).unwrap();
+
+            let meta = Tools::SYSTEM
+                .probe(&path, &never)
+                .unwrap_or_else(|e| panic!("{extension}: {e}"));
+            assert_eq!(meta.duration_ms, Some(1000), "{extension}");
+            assert_eq!(
+                (meta.width, meta.height),
+                (Some(72), Some(56)),
+                "{extension}"
+            );
+            let frame = Tools::SYSTEM
+                .frame(&path, meta.duration_ms, 512, &never)
+                .unwrap_or_else(|e| panic!("{extension}: {e}"));
+            assert_eq!((frame.width(), frame.height()), (72, 56), "{extension}");
+        }
     }
 }

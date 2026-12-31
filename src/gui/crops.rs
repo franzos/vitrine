@@ -33,7 +33,17 @@ impl Crops {
         }
     }
 
-    /// Failed crops aren't retried.
+    #[cfg(test)]
+    pub fn failures(&self) -> usize {
+        self.failed.len()
+    }
+
+    /// Failed crops are requested again.
+    pub fn forget_failures(&mut self) {
+        self.failed.clear();
+    }
+
+    /// Failed crops aren't retried until [`Self::forget_failures`].
     pub fn get(&mut self, ctx: &Context, face: FaceId) -> Option<TextureHandle> {
         self.receive(ctx);
         if let Some(texture) = self.textures.get(&face) {

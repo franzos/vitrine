@@ -1,7 +1,6 @@
 //! Geo stage: EXIF GPS coordinates of content not yet scanned.
 
-use std::fs::File;
-use std::io::{self, BufReader};
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,11 +58,8 @@ pub(crate) fn failure(geo_db: &Path, error: GeoError) -> Failure {
 
 /// Latitude and longitude in degrees, south and west negative. `Ok(None)` when the file has no usable GPS position; `Err` only when it can't be read.
 pub(crate) fn read_gps(path: &Path) -> io::Result<Option<(f64, f64)>> {
-    let file = File::open(path)?;
     // a malformed EXIF block can panic the reader; that's no usable GPS, same as one it rejects
-    let exif = panic::catch_unwind(AssertUnwindSafe(|| {
-        exif::Reader::new().read_from_container(&mut BufReader::new(file))
-    }));
+    let exif = panic::catch_unwind(AssertUnwindSafe(|| crate::decode::read_exif(path)));
     match exif {
         Ok(Ok(exif)) => Ok(coordinates(&exif)),
         // a truncated file stays truncated; retrying it every run gains nothing
@@ -107,6 +103,7 @@ fn degrees(exif: &Exif, tag: Tag, reference: Tag, positive: u8, negative: u8) ->
 #[cfg(test)]
 mod tests {
     use super::super::meta::exif_jpeg::{self, GPS_IFD, Value};
+    use super::super::meta::raf;
     use super::*;
 
     fn fixture(name: &str) -> PathBuf {
@@ -142,6 +139,15 @@ mod tests {
     fn reads_the_fixture_with_a_western_longitude() {
         let got = read_gps(&fixture("gps.jpg")).unwrap();
         assert!(close(got, (38.7223, -9.1393)), "{got:?}");
+    }
+
+    #[test]
+    fn reads_a_raf_through_its_embedded_jpeg() {
+        let mut bytes = raf(&std::fs::read(fixture("gps.jpg")).unwrap());
+        let got = read_built(&bytes);
+        assert!(close(got, (38.7223, -9.1393)), "{got:?}");
+        bytes[84..92].fill(0xFF);
+        assert_eq!(read_built(&bytes), None);
     }
 
     #[test]

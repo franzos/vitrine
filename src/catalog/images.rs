@@ -86,7 +86,7 @@ fn from_row(row: &Row<'_>) -> rusqlite::Result<Image> {
     })
 }
 
-/// Keeps `hidden_at` only while the content at the path is unchanged.
+/// Clears `hidden_at` only when the old and the new content hash are both known and differ.
 pub fn upsert(conn: &Connection, image: &NewImage<'_>) -> Result<ImageId> {
     let id = conn.query_row(
         "INSERT INTO images (path, size, mtime_ns, sha256, kind, status, width, height, taken_at,
@@ -97,7 +97,8 @@ pub fn upsert(conn: &Connection, image: &NewImage<'_>) -> Result<ImageId> {
              kind = excluded.kind, status = 'active', width = excluded.width,
              height = excluded.height, taken_at = excluded.taken_at,
              duration_ms = excluded.duration_ms, codec = excluded.codec, error = excluded.error,
-             hidden_at = CASE WHEN images.sha256 IS excluded.sha256 THEN images.hidden_at END
+             hidden_at = CASE WHEN images.sha256 <> excluded.sha256 THEN NULL
+                              ELSE images.hidden_at END
          RETURNING id",
         params![
             path_str(image.path)?,
@@ -161,6 +162,17 @@ pub fn set_status_many(conn: &Connection, ids: &[ImageId], status: Status) -> Re
     )?)
 }
 
+/// Content hashes of `ids` that no active row has.
+pub fn orphaned(conn: &Connection, ids: &[ImageId]) -> Result<Vec<Sha256>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT i.sha256 FROM json_each(?1) j JOIN images i ON i.id = j.value
+         WHERE i.sha256 IS NOT NULL AND NOT EXISTS
+             (SELECT 1 FROM images a WHERE a.sha256 = i.sha256 AND a.status = 'active')",
+    )?;
+    let rows = stmt.query_map([id_array(ids)], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn set_taken_at(conn: &Connection, id: ImageId, taken_at: &str) -> Result<()> {
     conn.execute(
         "UPDATE images SET taken_at = ?2 WHERE id = ?1",
@@ -198,6 +210,16 @@ pub fn relink(
     Ok(())
 }
 
+/// Active rows with this content and no error get `error`.
+pub fn copy_error(conn: &Connection, sha256: &Sha256, kind: Kind, error: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE images SET error = ?3
+         WHERE sha256 = ?1 AND kind = ?2 AND status = 'active' AND error IS NULL",
+        params![sha256, kind, error],
+    )?;
+    Ok(())
+}
+
 pub fn missing(conn: &Connection) -> Result<Vec<Image>> {
     let sql = format!("SELECT {COLUMNS} FROM images WHERE status = 'missing' ORDER BY path");
     let mut stmt = conn.prepare(&sql)?;
@@ -222,6 +244,8 @@ pub struct Entry {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub duration_ms: Option<u64>,
+    pub size: u64,
+    pub mtime_ns: i64,
 }
 
 /// Grid order over `images i`: capture time, then path; undated content last.
@@ -230,7 +254,7 @@ pub(crate) const ENTRY_ORDER: &str = "i.taken_at IS NULL, i.taken_at, i.path";
 pub fn entries_under(conn: &Connection, folder: &Path, view: View) -> Result<Vec<Entry>> {
     let (lower, upper) = prefix_range(path_str(folder)?);
     let mut stmt = conn.prepare(&format!(
-        "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms FROM images i
+        "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms, i.size, i.mtime_ns FROM images i
          WHERE i.path >= ?1 AND i.path < ?2 AND {} ORDER BY {ENTRY_ORDER}",
         view.sql()
     ))?;
@@ -241,7 +265,7 @@ pub fn entries_under(conn: &Connection, folder: &Path, view: View) -> Result<Vec
 /// Rows among `ids` in `view`, in [`ENTRY_ORDER`].
 pub fn entries_by_id(conn: &Connection, ids: &[ImageId], view: View) -> Result<Vec<Entry>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms
+        "SELECT i.id, i.path, i.sha256, i.kind, i.width, i.height, i.duration_ms, i.size, i.mtime_ns
          FROM json_each(?1) j JOIN images i ON i.id = j.value
          WHERE {} ORDER BY {ENTRY_ORDER}",
         view.sql()
@@ -265,7 +289,7 @@ pub(crate) fn id_array(ids: &[ImageId]) -> String {
     array
 }
 
-/// Expects columns `id, path, sha256, kind, width, height, duration_ms` in that order.
+/// Expects columns `id, path, sha256, kind, width, height, duration_ms, size, mtime_ns` in that order.
 pub(crate) fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
         id: ImageId(row.get(0)?),
@@ -275,6 +299,8 @@ pub(crate) fn entry_from_row(row: &Row<'_>) -> rusqlite::Result<Entry> {
         width: row.get(4)?,
         height: row.get(5)?,
         duration_ms: row.get(6)?,
+        size: row.get(7)?,
+        mtime_ns: row.get(8)?,
     })
 }
 
@@ -469,6 +495,57 @@ mod tests {
     }
 
     #[test]
+    fn upsert_keeps_hidden_through_a_failed_read() {
+        let (_dir, conn) = temp();
+        let mut img = new("/p/a.jpg");
+        img.sha256 = Some([1; 32]);
+        let id = upsert(&conn, &img).unwrap();
+        set_hidden(&conn, &[id], Some(5)).unwrap();
+        let hidden_after = |sha256| {
+            upsert(
+                &conn,
+                &NewImage {
+                    sha256,
+                    ..img.clone()
+                },
+            )
+            .unwrap();
+            get(&conn, id).unwrap().unwrap().hidden_at
+        };
+        assert_eq!(hidden_after(None), Some(5));
+        assert_eq!(hidden_after(Some([1; 32])), Some(5));
+        assert_eq!(hidden_after(Some([2; 32])), None);
+    }
+
+    #[test]
+    fn copy_error_fills_only_active_rows_of_the_content() {
+        let (_dir, conn) = temp();
+        let mut img = new("/p/a.png");
+        img.sha256 = Some([1; 32]);
+        let same = upsert(&conn, &img).unwrap();
+        img.path = Path::new("/p/missing.png");
+        let gone = upsert(&conn, &img).unwrap();
+        set_status(&conn, gone, Status::Missing).unwrap();
+        img.path = Path::new("/p/failed.png");
+        img.error = Some("bad header");
+        let failed = upsert(&conn, &img).unwrap();
+        img.error = None;
+        img.path = Path::new("/p/a.mp4");
+        img.kind = Kind::Video;
+        let video = upsert(&conn, &img).unwrap();
+        img.path = Path::new("/p/b.png");
+        img.kind = Kind::Image;
+        img.sha256 = Some([2; 32]);
+        let other = upsert(&conn, &img).unwrap();
+
+        copy_error(&conn, &[1; 32], Kind::Image, "thumbnail: bad").unwrap();
+        let error = |id| get(&conn, id).unwrap().unwrap().error;
+        assert_eq!(error(same).as_deref(), Some("thumbnail: bad"));
+        assert_eq!(error(failed).as_deref(), Some("bad header"));
+        assert_eq!([gone, video, other].map(error), [None, None, None]);
+    }
+
+    #[test]
     fn upsert_round_trips_video_meta_into_image_and_entry() {
         let (_dir, conn) = temp();
         let mut video = new("/p/a.mp4");
@@ -518,6 +595,29 @@ mod tests {
         assert_eq!(paths(&missing(&conn).unwrap()), ["/p/a.jpg", "/p/c.jpg"]);
         assert_eq!(set_status_many(&conn, &ids, Status::Active).unwrap(), 3);
         assert!(missing(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn orphaned_lists_hashes_without_an_active_row() {
+        let (_dir, conn) = temp();
+        let add = |path, sha256, status| {
+            let mut img = new(path);
+            img.sha256 = sha256;
+            let id = upsert(&conn, &img).unwrap();
+            set_status(&conn, id, status).unwrap();
+            id
+        };
+        let ids = [
+            add("/p/a.jpg", Some([1; 32]), Status::Missing),
+            add("/p/a2.jpg", Some([1; 32]), Status::Missing),
+            add("/p/b.jpg", Some([2; 32]), Status::Missing),
+            add("/p/c.jpg", None, Status::Missing),
+            add("/p/d.jpg", Some([3; 32]), Status::Active),
+        ];
+        add("/p/b2.jpg", Some([2; 32]), Status::Active);
+        add("/p/e.jpg", Some([4; 32]), Status::Missing);
+        assert_eq!(orphaned(&conn, &ids).unwrap(), [[1; 32]]);
+        assert!(orphaned(&conn, &[]).unwrap().is_empty());
     }
 
     #[test]

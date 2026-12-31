@@ -1210,6 +1210,8 @@ mod tests {
             width: None,
             height: None,
             duration_ms: None,
+            size: 0,
+            mtime_ns: 0,
         }];
         harness.state_mut().map.set_points(&[]);
         harness.state_mut().map.set_points(&POINTS);

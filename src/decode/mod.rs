@@ -4,22 +4,14 @@
 mod loader;
 
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
-use std::thread;
+use std::path::Path;
 
 use image::DynamicImage;
 
-pub(crate) use loader::{RAW_EXTENSIONS, check_dimensions};
+pub(crate) use loader::{
+    JPEG_MEMORY, RAW_EXTENSIONS, check_dimensions, jxl_builder, raf_jpeg, read_exif,
+};
 pub use loader::{open_image, orientation, reorient};
-
-#[derive(Debug)]
-pub struct Frame {
-    pub path: PathBuf,
-    pub image: anyhow::Result<Arc<DynamicImage>>,
-}
 
 pub fn decode(path: &Path) -> anyhow::Result<DynamicImage> {
     // quickraw and others index into buffers at offsets read from the file
@@ -40,39 +32,14 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_default()
 }
 
-/// Setting `stop` before the decode finishes drops the result and skips `repaint`.
-pub fn send_image_threaded(
-    img_location: &Path,
-    texture_sender: Sender<Frame>,
-    stop: Arc<AtomicBool>,
-    repaint: impl FnOnce() + Send + 'static,
-) {
-    let path = img_location.to_path_buf();
-    thread::spawn(move || {
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let image = decode(&path).map(Arc::new);
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        _ = texture_sender.send(Frame { path, image });
-        repaint();
-    });
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc::channel;
-    use std::time::Duration;
 
     use image::GenericImageView;
     use sha2::{Digest, Sha256};
 
-    use super::{decode, send_image_threaded};
+    use super::decode;
 
     const FIXTURES: &[(&str, (u32, u32))] = &[
         ("jpeg.jpg", (64, 48)),
@@ -147,11 +114,11 @@ mod tests {
         !crc
     }
 
-    fn huge_png() -> Vec<u8> {
+    fn png_header(width: u32, height: u32, depth: u8, color: u8) -> Vec<u8> {
         let mut ihdr = b"IHDR".to_vec();
-        ihdr.extend(65535u32.to_be_bytes());
-        ihdr.extend(65535u32.to_be_bytes());
-        ihdr.extend([8, 6, 0, 0, 0]);
+        ihdr.extend(width.to_be_bytes());
+        ihdr.extend(height.to_be_bytes());
+        ihdr.extend([depth, color, 0, 0, 0]);
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.extend(13u32.to_be_bytes());
         png.extend(&ihdr);
@@ -198,7 +165,11 @@ mod tests {
     fn oversized_header_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         for (name, bytes) in [
-            ("huge.png", huge_png()),
+            ("huge.png", png_header(65535, 65535, 8, 6)),
+            // 4 bytes per pixel overflow a u64 to exactly the limit
+            ("overflow.png", png_header(0x6000_0000, 0xAAAA_AAAB, 8, 0)),
+            // within the limit at 4 bytes per pixel, twice over it at 8
+            ("rgba16.png", png_header(23170, 23170, 16, 6)),
             ("huge.jpg", huge_jpeg()),
             ("huge.tif", huge_tiff()),
         ] {
@@ -209,6 +180,75 @@ mod tests {
         }
     }
 
+    /// 64x64 progressive 4:4:4 JPEG with 16000x16000 in its header.
+    pub(crate) fn huge_progressive_jpeg() -> Vec<u8> {
+        let mut compressor = turbojpeg::Compressor::new().unwrap();
+        compressor.set_progressive(true).unwrap();
+        compressor.set_subsamp(turbojpeg::Subsamp::None).unwrap();
+        let mut jpeg = compressor
+            .compress_to_vec(turbojpeg::Image {
+                pixels: &[128; 64 * 64 * 3],
+                width: 64,
+                pitch: 64 * 3,
+                height: 64,
+                format: turbojpeg::PixelFormat::RGB,
+            })
+            .unwrap();
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC2]).unwrap();
+        let side = 16000u16.to_be_bytes();
+        jpeg[sof + 5..sof + 9].copy_from_slice(&[side, side].concat());
+        jpeg
+    }
+
+    /// The `dng.dng` fixture with `jpeg` as its preview.
+    fn dng_with_preview(jpeg: &[u8]) -> Vec<u8> {
+        let mut dng = std::fs::read(fixture("dng.dng")).unwrap();
+        // StripByteCounts, one LONG
+        let entry = [0x17, 0x01, 4, 0, 1, 0, 0, 0];
+        let length = dng.windows(8).position(|w| w == entry).unwrap() + 8;
+        let preview = dng.windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]);
+        dng.truncate(preview.unwrap());
+        dng[length..length + 4].copy_from_slice(&u32::try_from(jpeg.len()).unwrap().to_le_bytes());
+        dng.extend(jpeg);
+        dng
+    }
+
+    fn assert_over_limit(name: &str, bytes: &[u8]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let error = decode(&path).map(|_| ()).expect_err(name);
+        assert!(
+            format!("{error:#}").contains("16000x16000 is larger than the decode limit"),
+            "{name}: {error:#}"
+        );
+    }
+
+    #[test]
+    fn oversized_progressive_jpeg_is_an_error() {
+        assert_over_limit("huge.jpg", &huge_progressive_jpeg());
+    }
+
+    #[test]
+    fn oversized_jpeg_detected_as_jpeg_ls_is_an_error() {
+        let mut jpeg = huge_progressive_jpeg();
+        // an empty segment that makes it look like JPEG-LS, which `image` skips
+        jpeg.splice(2..2, [0xFF, 0xF7, 0, 2]);
+        assert_over_limit("huge.jpg", &jpeg);
+    }
+
+    #[test]
+    fn oversized_raw_preview_is_an_error() {
+        assert_over_limit("huge.dng", &dng_with_preview(&huge_progressive_jpeg()));
+    }
+
+    #[test]
+    fn jxl_extra_channel_is_ignored() {
+        let image = decode(&fixture("jxl-extra.jxl")).unwrap();
+        let expected = image::RgbImage::from_pixel(64, 64, image::Rgb([200, 100, 50]));
+        assert!(image.as_rgb8() == Some(&expected));
+    }
+
     #[test]
     fn decoder_panic_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -217,50 +257,5 @@ mod tests {
         std::fs::write(&path, &dng[..dng.len() - 100]).unwrap();
         let error = decode(&path).unwrap_err();
         assert!(format!("{error:#}").contains("panicked"), "{error:#}");
-    }
-
-    #[test]
-    fn threaded_decode_sends_frame_and_repaints() {
-        let (tx, rx) = channel();
-        let repaints = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&repaints);
-        let path = fixture("heic.heic");
-        send_image_threaded(&path, tx, Arc::new(AtomicBool::new(false)), move || {
-            counter.fetch_add(1, Ordering::SeqCst);
-        });
-        let frame = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(frame.path, path);
-        assert_eq!(frame.image.unwrap().dimensions(), (68, 52));
-        // the sender is dropped once the thread ends, after the repaint
-        assert!(rx.recv_timeout(Duration::from_secs(10)).is_err());
-        assert_eq!(repaints.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn threaded_decode_sends_errors() {
-        let (tx, rx) = channel();
-        send_image_threaded(
-            &fixture("missing.png"),
-            tx,
-            Arc::new(AtomicBool::new(false)),
-            || {},
-        );
-        let frame = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(frame.image.is_err());
-    }
-
-    #[test]
-    fn stopped_decode_sends_nothing() {
-        let (tx, rx) = channel();
-        let repainted = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&repainted);
-        send_image_threaded(
-            &fixture("jpeg.jpg"),
-            tx,
-            Arc::new(AtomicBool::new(true)),
-            move || flag.store(true, Ordering::SeqCst),
-        );
-        assert!(rx.recv_timeout(Duration::from_secs(10)).is_err());
-        assert!(!repainted.load(Ordering::SeqCst));
     }
 }

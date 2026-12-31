@@ -11,15 +11,16 @@ use anyhow::ensure;
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, RgbImage};
 
-use super::Failure;
 use super::writer::Op;
+use super::{DECODE_SLOTS, Failure, workers};
 use crate::catalog::faces::ModelId;
 use crate::db::Sha256;
 use crate::faces::align::align;
 use crate::faces::{Detection, FaceDetector, FaceEmbedder};
+use crate::slots::Slots;
 
-/// Images decoded at once; inference is serialised by the runtime's session locks.
-const WORKERS: usize = 4;
+/// Decoded bytes above which an image keeps its slot until it's scanned; smaller ones are held by every worker at once.
+const LARGE_IMAGE: usize = 200_000_000;
 pub const CROP_SIZE: u32 = 128;
 /// Crop square side relative to the face box's longer side.
 const CROP_MARGIN: f64 = 1.3;
@@ -76,9 +77,10 @@ pub(crate) fn scan_all(
 ) {
     let queue = Mutex::new(pending.into_iter());
     let stop = AtomicBool::new(false);
-    let (queue, stop) = (&queue, &stop);
+    let decodes = Slots::new(DECODE_SLOTS);
+    let (queue, stop, decodes) = (&queue, &stop, &decodes);
     thread::scope(|s| {
-        for _ in 0..WORKERS {
+        for _ in 0..workers() {
             let tx = tx.clone();
             s.spawn(move || {
                 while !cancel.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
@@ -86,7 +88,7 @@ pub(crate) fn scan_all(
                     let Some((sha256, path)) = next else {
                         break;
                     };
-                    let (faces, error) = scan(models, &path).unwrap_or_else(|e| {
+                    let (faces, error) = scan(models, &path, decodes).unwrap_or_else(|e| {
                         stop.store(true, Ordering::Relaxed);
                         (None, Some(format!("faces: {e:#}")))
                     });
@@ -107,15 +109,21 @@ pub(crate) fn scan_all(
 }
 
 /// `Err` means a model failed, not the image.
-fn scan(models: &Models, path: &Path) -> anyhow::Result<(Option<Vec<Found>>, Option<String>)> {
+fn scan(
+    models: &Models,
+    path: &Path,
+    decodes: &Slots,
+) -> anyhow::Result<(Option<Vec<Found>>, Option<String>)> {
     // unopenable: retry next run; opens but won't decode: stays that way until the content changes
     if let Err(e) = File::open(path) {
         return Ok((None, Some(format!("faces: {e}"))));
     }
+    let slot = decodes.acquire();
     let image = match crate::decode::decode(path) {
         Ok(image) => image.into_rgb8(),
         Err(e) => return Ok((Some(Vec::new()), Some(format!("faces: {e:#}")))),
     };
+    let _slot = (image.as_raw().len() > LARGE_IMAGE).then_some(slot);
     let mut detections = models.detector.detect(&image)?;
     let mut aligned = Vec::with_capacity(detections.len());
     detections.retain(|d| match align(&image, &d.landmarks) {

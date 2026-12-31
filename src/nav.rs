@@ -207,6 +207,8 @@ mod tests {
                 width: None,
                 height: None,
                 duration_ms: None,
+                size: 0,
+                mtime_ns: 0,
             })
             .collect()
     }

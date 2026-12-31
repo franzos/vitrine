@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{GeoError, Rows};
+use crate::db::create_private_dir;
 
 pub const BASE_URL: &str = "https://download.geonames.org/export/dump";
 
@@ -154,7 +155,7 @@ pub fn fetch_with(
             .build()
             .into();
         if let Some(dir) = dest.parent() {
-            fs::create_dir_all(dir).map_err(io_err(dir))?;
+            create_private_dir(dir).map_err(io_err(dir))?;
         }
         for (source, path) in sources.iter().zip(&zips) {
             download_to(&agent, base_url, source, limits.zip, path)?;

@@ -20,6 +20,7 @@ pub const MIN_TILE: f32 = 96.0;
 pub const MAX_TILE: f32 = 384.0;
 const DEFAULT_TILE: f32 = 192.0;
 const TILE_STEP: f32 = 16.0;
+/// Least number of cached textures.
 const TEXTURES: usize = 600;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -92,6 +93,11 @@ impl Grid {
     #[must_use]
     pub fn pending(&self) -> usize {
         self.loader.as_ref().map_or(0, Loader::pending)
+    }
+
+    /// Failed thumbnails are requested again.
+    pub fn forget_failures(&mut self) {
+        self.failed.clear();
     }
 
     /// Scrolls to the top on the next frame.
@@ -175,7 +181,6 @@ impl Grid {
         can_delete: bool,
         can_hide: bool,
     ) -> Option<Action> {
-        self.receive(ui.ctx());
         self.resize(ui);
         let tile = self.tile;
         let spacing = ui.spacing().item_spacing;
@@ -183,6 +188,10 @@ impl Grid {
         let columns = columns(width, tile, spacing.x);
         let rows = nav.len().div_ceil(columns);
         self.layout = Layout { columns, rows };
+        let visible_rows = (ui.available_height() / (tile + spacing.y)).ceil() as usize;
+        self.textures
+            .set_capacity(TEXTURES.max(2 * columns * visible_rows));
+        self.receive(ui.ctx());
         let bucket = bucket_for(tile * ui.ctx().pixels_per_point());
 
         let mut action = self.keyboard(ui, nav, selection, columns, can_delete);
@@ -497,6 +506,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use egui_kittest::kittest::Queryable;
     use sha2::Digest;
 
     use super::*;
@@ -577,6 +587,8 @@ mod tests {
             width: Some(72),
             height: Some(56),
             duration_ms: Some(1000),
+            size: 0,
+            mtime_ns: 0,
         };
 
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -602,6 +614,8 @@ mod tests {
             width: None,
             height: None,
             duration_ms: Some(83_000),
+            size: 0,
+            mtime_ns: 0,
         };
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -617,6 +631,40 @@ mod tests {
             })
             .collect();
         assert!(texts.iter().any(|t| t == "1:23"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_4k_grid_of_small_tiles_has_a_texture_for_every_painted_tile() {
+        let entries = (0..5000)
+            .map(|n| Entry {
+                id: crate::catalog::images::ImageId(n),
+                path: format!("{n}.jpg").into(),
+                sha256: None,
+                kind: Kind::Image,
+                width: None,
+                height: None,
+                duration_ms: None,
+                size: 0,
+                mtime_ns: 0,
+            })
+            .collect();
+        let mut nav = NavSet::new(entries);
+        let mut selection = Selection::default();
+        let mut grid = Grid::new(None);
+        grid.set_tile(MIN_TILE);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(vec2(3840.0, 2160.0))
+            .build_ui_state(
+                |ui, grid: &mut Grid| {
+                    grid.show(ui, &mut nav, &mut selection, false, false, false);
+                },
+                grid,
+            );
+        harness.run_steps(1);
+        let painted = harness.query_all_by_label_contains(".jpg").count();
+        let capacity = harness.state().textures.capacity();
+        assert!(painted > TEXTURES, "{painted} painted");
+        assert!(capacity >= painted, "{capacity} for {painted}");
     }
 
     #[test]

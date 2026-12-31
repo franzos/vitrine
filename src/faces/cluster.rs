@@ -1313,6 +1313,7 @@ mod tests {
                 &paths,
                 std::slice::from_ref(&root),
                 &config,
+                false,
                 &AtomicBool::new(false),
                 |_| {},
             )

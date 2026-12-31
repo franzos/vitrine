@@ -332,6 +332,8 @@ mod tests {
             width: size.map(|s| s.0),
             height: size.map(|s| s.1),
             duration_ms: None,
+            size: 0,
+            mtime_ns: 0,
         }
     }
 

@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use crate::db::create_private_dir;
+
 pub const LICENSE_NOTE: &str = "\
 The face models are InsightFace buffalo_l (det_10g.onnx, w600k_r50.onnx).
 InsightFace's license for them reads:
@@ -82,7 +84,7 @@ pub fn fetch_files<'a>(
     dir: &Path,
     files: &[ModelFile<'a>],
 ) -> Result<Vec<(&'a str, Outcome)>, FetchError> {
-    fs::create_dir_all(dir).map_err(|source| FetchError::Io {
+    create_private_dir(dir).map_err(|source| FetchError::Io {
         path: dir.to_owned(),
         source,
     })?;

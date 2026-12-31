@@ -25,6 +25,11 @@ convert "$(src 48x32)" -type TrueColor -compress lzw -define tiff:rows-per-strip
 heif-enc -q 80 -o heic.heic "$(src 68x52)"
 heif-enc -A -q 80 -o avif.avif "$(src 70x54)"
 cjxl -q 90 "$(src 74x58)" jxl.jxl
+# solid 200,100,50 with one extra channel that isn't alpha
+python3 -c 'import sys
+header = b"P7\nWIDTH 64\nHEIGHT 64\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB\nTUPLTYPE Optional\nENDHDR\n"
+sys.stdout.buffer.write(header + bytes([200, 100, 50, 128]) * 64 * 64)' > "$tmp/extra.pam"
+cjxl -d 0 -e 1 "$tmp/extra.pam" jxl-extra.jxl
 convert "$(src 80x60)" -quality 85 "$tmp/preview.jpg"
 python3 dng.py "$tmp/preview.jpg" dng.dng
 convert "$(src 84x56)" -quality 85 "$tmp/preview-6.jpg"

@@ -37,6 +37,7 @@ impl Indexing {
         paths: Paths,
         roots: Vec<PathBuf>,
         faces: Faces,
+        retry_errors: bool,
         ctx: egui::Context,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
@@ -45,7 +46,7 @@ impl Indexing {
             .name("vitrine-index".to_owned())
             .spawn({
                 let cancel = Arc::clone(&cancel);
-                move || work(&paths, &roots, &faces, &cancel, &tx, &ctx)
+                move || work(&paths, &roots, &faces, retry_errors, &cancel, &tx, &ctx)
             })?;
         Ok(Self {
             rx,
@@ -73,6 +74,7 @@ fn work(
     paths: &Paths,
     roots: &[PathBuf],
     faces: &Faces,
+    retry_errors: bool,
     cancel: &AtomicBool,
     tx: &Sender<Update>,
     ctx: &egui::Context,
@@ -83,7 +85,7 @@ fn work(
     };
     loop {
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
-            index::run(paths, roots, faces, cancel, |event| {
+            index::run(paths, roots, faces, retry_errors, cancel, |event| {
                 send(Update::Event(event.clone()));
             })
         }));

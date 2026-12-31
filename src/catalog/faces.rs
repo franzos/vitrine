@@ -196,6 +196,18 @@ pub fn insert_scan(
         .collect()
 }
 
+/// Makes the content pending again for each model that found no faces in it.
+pub fn delete_empty_scans(conn: &Connection, sha256: &Sha256) -> Result<()> {
+    conn.execute(
+        "DELETE FROM face_scans AS s
+         WHERE s.sha256 = ?1 AND NOT EXISTS (
+             SELECT 1 FROM faces f WHERE f.sha256 = s.sha256 AND f.model_id = s.model_id
+         )",
+        [sha256],
+    )?;
+    Ok(())
+}
+
 /// `false` when the face is gone or not-a-face, the person is gone or of another model, or `by` is auto and the face is manual or the person ignored.
 pub fn assign(conn: &Connection, face: FaceId, person: PersonId, by: AssignedBy) -> Result<bool> {
     let changed = conn.execute(

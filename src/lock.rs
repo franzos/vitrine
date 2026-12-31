@@ -1,8 +1,10 @@
-use std::fs::{self, File, TryLockError};
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+
+use crate::db::create_private_dir;
 
 const RETRIES: u32 = 20;
 const RETRY_WAIT: Duration = Duration::from_millis(5);
@@ -31,7 +33,7 @@ impl IndexLock {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(io_err)?;
+            create_private_dir(parent).map_err(io_err)?;
         }
         let file = File::options()
             .create(true)

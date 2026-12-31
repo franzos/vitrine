@@ -1,20 +1,19 @@
-//! A rayon pool hashes and thumbnails; the calling thread is the only writer and commits in batches.
+//! Worker threads hash and thumbnail; the calling thread is the only writer and commits in batches.
 //! Rows whose file is gone are marked missing, never deleted; a new path with the same content takes over the row.
 
 mod faces;
 mod geo;
 mod meta;
-mod walk;
+pub(crate) mod walk;
 mod writer;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::num::NonZero;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
-
-use rayon::prelude::*;
 
 use crate::catalog::faces::ModelId;
 use crate::catalog::images::{self, Image, ImageId, Kind, Status};
@@ -122,22 +121,28 @@ struct Job {
     mtime_ns: i64,
     kind: Kind,
     existing: Option<ImageId>,
+    /// The last read of the existing row failed.
+    failed: bool,
 }
 
+#[derive(Debug, Clone)]
 struct Donor {
     id: ImageId,
     path: PathBuf,
     meta: Meta,
+    error: Option<String>,
 }
 
 /// Holds the indexer lock for the whole run. Only rows at or below `roots` are compared with the disk; an unresolvable root's rows are left alone.
 /// Unreadable files and folders, and missing or unloadable face models, go to [`Summary::failures`], not `Err`.
+/// `retry_errors` reads unchanged files again whose row has an error; videos only while ffmpeg is present.
 /// `on_event` runs on the calling thread after each batch commits.
 /// `cancel` stops once in-progress files are committed; the run isn't recorded and nothing is marked missing unless hashing finished.
 pub fn run(
     paths: &Paths,
     roots: &[PathBuf],
     faces: &config::Faces,
+    retry_errors: bool,
     cancel: &AtomicBool,
     on_event: impl FnMut(&IndexEvent),
 ) -> Result<Summary, Error> {
@@ -166,7 +171,15 @@ pub fn run(
             config: faces,
         })
     };
-    run_with(paths, roots, stage, &Tools::SYSTEM, cancel, on_event)
+    run_with(
+        paths,
+        roots,
+        stage,
+        &Tools::SYSTEM,
+        retry_errors,
+        cancel,
+        on_event,
+    )
 }
 
 /// Without working `tools`, videos are stored unhashed and the run reports one failure.
@@ -175,6 +188,7 @@ fn run_with(
     roots: &[PathBuf],
     stage: Stage<'_>,
     tools: &Tools,
+    retry_errors: bool,
     cancel: &AtomicBool,
     mut on_event: impl FnMut(&IndexEvent),
 ) -> Result<Summary, Error> {
@@ -235,10 +249,16 @@ fn run_with(
     let mut direct = Vec::new();
     for (path, found) in walked.files {
         let row = known.remove(&path);
+        // catalogs from before errors were recorded only have the missing dimensions to go by
+        let failed = row.as_ref().is_some_and(|row| {
+            row.error.is_some()
+                || (row.kind == Kind::Image && row.sha256.is_some() && row.width.is_none())
+        });
         if let Some(row) = &row
             && row.size == found.size
             && row.mtime_ns == found.mtime_ns
             && (row.sha256.is_some() || (row.kind == Kind::Video && !have_tools))
+            && !(retry_errors && failed && (row.kind == Kind::Image || have_tools))
         {
             if row.status == Status::Missing {
                 direct.push(Op::Restore { id: row.id, path });
@@ -247,7 +267,7 @@ fn run_with(
         }
         let existing = row.map(|r| r.id);
         if found.kind == Kind::Video && !have_tools {
-            direct.push(Op::Store(video(path, &found, existing)));
+            direct.push(Op::Store(video(path, &found, existing, failed)));
         } else {
             jobs.push(Job {
                 path,
@@ -255,6 +275,7 @@ fn run_with(
                 mtime_ns: found.mtime_ns,
                 kind: found.kind,
                 existing,
+                failed,
             });
         }
     }
@@ -307,20 +328,32 @@ fn run_with(
     writer.thumbs = thumbs_conn;
 
     let (tx, rx) = mpsc::channel();
+    let queue = Mutex::new(jobs.into_iter());
     let hashed = thread::scope(|s| {
-        let (donors, thumbnails) = (&donors, &thumbnails);
-        s.spawn(move || {
-            // a send fails once the writer stopped on an error; that ends the pool early
-            _ = jobs.into_par_iter().try_for_each_with(tx, |tx, job| {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(());
+        let (queue, donors, thumbnails) = (&queue, &donors, &thumbnails);
+        for _ in 0..workers() {
+            let tx = tx.clone();
+            s.spawn(move || {
+                while !cancel.load(Ordering::Relaxed) {
+                    // a separate statement, so the lock isn't held through `hash`
+                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some(job) = next else {
+                        break;
+                    };
+                    let Some(stored) = hash(job, donors, thumbnails, tools, cancel) else {
+                        break;
+                    };
+                    if tx.send(Op::Store(stored)).is_err() {
+                        break;
+                    }
                 }
-                let stored = hash(job, donors, thumbnails, tools, cancel).ok_or(())?;
-                tx.send(Op::Store(stored)).map_err(drop)
             });
-        });
-        writer.drain(direct, &rx)
+        }
+        // `drain` ends once every sender is gone
+        drop(tx);
+        writer.drain(direct, rx)
     })?;
+    writer.copy_thumbnail_errors()?;
     if !hashed {
         return Err(Error::Cancelled);
     }
@@ -387,7 +420,7 @@ fn face_stage<F: FnMut(&IndexEvent)>(
     let (tx, rx) = mpsc::channel();
     let complete = thread::scope(|s| {
         s.spawn(move || faces::scan_all(pending, &models, model, cancel, &tx));
-        writer.drain(Vec::new(), &rx)
+        writer.drain(Vec::new(), rx)
     })?;
     Ok(complete)
 }
@@ -407,7 +440,7 @@ fn geo_stage<F: FnMut(&IndexEvent)>(
         let (tx, rx) = mpsc::channel();
         let complete = thread::scope(|s| {
             s.spawn(move || geo::scan_all(pending, cancel, &tx));
-            writer.drain(Vec::new(), &rx)
+            writer.drain(Vec::new(), rx)
         })?;
         if !complete {
             return Ok(false);
@@ -428,13 +461,14 @@ fn geo_stage<F: FnMut(&IndexEvent)>(
     }
 }
 
-fn video(path: PathBuf, found: &Found, existing: Option<ImageId>) -> Stored {
+fn video(path: PathBuf, found: &Found, existing: Option<ImageId>, failed: bool) -> Stored {
     Stored {
         path,
         size: found.size,
         mtime_ns: found.mtime_ns,
         kind: Kind::Video,
         existing,
+        failed,
         sha256: None,
         meta: Meta::default(),
         donors: Vec::new(),
@@ -443,8 +477,12 @@ fn video(path: PathBuf, found: &Found, existing: Option<ImageId>) -> Stored {
     }
 }
 
-/// Caps memory: the pool has a thread per core and each full decode may hold up to the decode limit. DCT-scaled JPEG decodes don't take a slot.
+/// Full decodes running at once, each up to the decode limit; DCT-scaled JPEG decodes don't take a slot.
 const DECODE_SLOTS: usize = 4;
+
+fn workers() -> usize {
+    thread::available_parallelism().map_or(1, NonZero::get)
+}
 
 struct Thumbnails {
     stored: HashSet<(Sha256, u32)>,
@@ -469,7 +507,7 @@ impl Thumbnails {
     }
 }
 
-/// Hashed rows whose file is gone, by content and kind: `gone` rows, plus `missing` rows outside `scope` whose path doesn't exist.
+/// Hashed rows whose file is gone, by content and kind: `gone` rows, plus `missing` rows outside `scope` whose path doesn't exist. Rows that vanished in this run come first, then those without an error.
 fn donors(
     gone: &[Image],
     missing: &[Image],
@@ -479,8 +517,10 @@ fn donors(
         !scope.iter().any(|root| row.path.starts_with(root))
             && fs::symlink_metadata(&row.path).is_err()
     });
+    let mut rows: Vec<&Image> = gone.iter().chain(elsewhere).collect();
+    rows.sort_by_key(|row| (row.status == Status::Missing, row.error.is_some()));
     let mut donors: HashMap<(Sha256, Kind), Vec<Donor>> = HashMap::new();
-    for row in gone.iter().chain(elsewhere) {
+    for row in rows {
         if let Some(sha256) = row.sha256 {
             donors.entry((sha256, row.kind)).or_default().push(Donor {
                 id: row.id,
@@ -491,6 +531,7 @@ fn donors(
                     duration_ms: row.duration_ms,
                     codec: row.codec.clone(),
                 },
+                error: row.error.clone(),
             });
         }
     }
@@ -511,6 +552,7 @@ fn hash(
         mtime_ns: job.mtime_ns,
         kind: job.kind,
         existing: job.existing,
+        failed: job.failed,
         sha256: None,
         meta: Meta::default(),
         donors: Vec::new(),
@@ -526,9 +568,11 @@ fn hash(
         }
     };
     stored.sha256 = Some(sha256);
-    if let Some(found) = donors.get(&(sha256, stored.kind)) {
+    if stored.existing.is_none()
+        && let Some(found) = donors.get(&(sha256, stored.kind))
+    {
         stored.meta = found[0].meta.clone();
-        stored.donors = found.iter().map(|d| (d.id, d.path.clone())).collect();
+        stored.donors.clone_from(found);
     } else if stored.kind == Kind::Video {
         match tools.probe(&stored.path, cancel) {
             Ok(probed) => stored.meta = probed.into(),
@@ -536,7 +580,7 @@ fn hash(
             Err(e) => stored.error = Some(format!("video: {e}")),
         }
     } else {
-        let (meta, error) = meta::read(&stored.path);
+        let (meta, error) = meta::read(&stored.path, &thumbnails.decodes);
         stored.meta = meta;
         stored.error = error.map(|e| format!("{e:#}"));
     }
@@ -587,6 +631,17 @@ mod tests {
 
     fn off() -> config::Faces {
         config::Faces::default()
+    }
+
+    /// [`super::run`] without retrying failed files.
+    fn run(
+        paths: &Paths,
+        roots: &[PathBuf],
+        faces: &config::Faces,
+        cancel: &AtomicBool,
+        on_event: impl FnMut(&IndexEvent),
+    ) -> Result<Summary, Error> {
+        super::run(paths, roots, faces, false, cancel, on_event)
     }
 
     fn setup() -> (tempfile::TempDir, Paths, PathBuf) {
@@ -649,6 +704,84 @@ mod tests {
         assert_eq!((summary.stats.added, summary.stats.vanished), (1, 1));
     }
 
+    /// Errors of the stored rows after indexing three identical truncated PNGs.
+    fn truncated_copies(cancelled: bool) -> Vec<Option<String>> {
+        let (_dir, paths, tree) = setup();
+        let png = fs::read(tree.join("png.png")).unwrap();
+        let copies = ["a.png", "b.png", "c.png"].map(|name| tree.join(name));
+        for path in &copies {
+            fs::write(path, &png[..100]).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let result = run(&paths, std::slice::from_ref(&tree), &off(), &cancel, |e| {
+            if cancelled && matches!(e, IndexEvent::Added { .. }) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert_eq!(matches!(result, Err(Error::Cancelled)), cancelled);
+        let conn = catalog::open(&paths.catalog_db()).unwrap();
+        let row = |path: &Path| images::get_by_path(&conn, path).unwrap();
+        if let Some(png) = row(&tree.join("png.png")) {
+            assert_eq!(png.error, None);
+        }
+        let rows = copies.iter().filter_map(|path| row(path));
+        rows.map(|row| row.error).collect()
+    }
+
+    #[test]
+    fn duplicates_share_the_thumbnail_error() {
+        let errors = truncated_copies(false);
+        assert_eq!(errors.len(), 3);
+        let first = errors[0].as_deref().unwrap_or_default();
+        assert!(first.starts_with("thumbnail:"), "{errors:?}");
+        assert!(errors.iter().all(|e| *e == errors[0]), "{errors:?}");
+    }
+
+    #[test]
+    fn duplicates_share_the_thumbnail_error_when_cancelled() {
+        // a batch committed before the cancel can hold fewer than three
+        let errors = truncated_copies(true);
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.as_ref().is_some_and(|e| e.starts_with("thumbnail:"))),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn retried_copies_agree_on_the_thumbnail_error() {
+        let (_dir, paths, tree) = setup();
+        let png = fs::read(tree.join("png.png")).unwrap();
+        fs::write(tree.join("copy.png"), &png).unwrap();
+        for name in ["a.png", "b.png"] {
+            fs::write(tree.join(name), &png[..100]).unwrap();
+        }
+        let roots = [tree.clone()];
+        run(&paths, &roots, &off(), &AtomicBool::new(false), |_| {}).unwrap();
+        catalog::open(&paths.catalog_db())
+            .unwrap()
+            .execute("UPDATE images SET error = 'thumbnail: injected'", [])
+            .unwrap();
+        thumbs::open(&paths.thumbs_db())
+            .unwrap()
+            .execute("DELETE FROM thumbs", [])
+            .unwrap();
+
+        let never = AtomicBool::new(false);
+        let summary = super::run(&paths, &roots, &off(), true, &never, |_| {}).unwrap();
+        assert_eq!((summary.stats.hashed, summary.stats.thumbnailed), (5, 2));
+        for name in ["jpeg.jpg", "png.png", "copy.png"] {
+            assert_eq!(row(&paths, &tree.join(name)).error, None, "{name}");
+        }
+        for name in ["a.png", "b.png"] {
+            // the copy that was tried is random, and so is the path in the error
+            let error = row(&paths, &tree.join(name)).error.unwrap();
+            assert!(error.starts_with("thumbnail: "), "{error}");
+            assert_ne!(error, "thumbnail: injected");
+        }
+    }
+
     fn with_clip(tree: &Path) -> PathBuf {
         let clip = tree.join("clip.mp4");
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -663,7 +796,7 @@ mod tests {
         cancel: &AtomicBool,
     ) -> (Result<Summary, Error>, Vec<IndexEvent>) {
         let mut events = Vec::new();
-        let result = run_with(paths, roots, Stage::Off, tools, cancel, |e| {
+        let result = run_with(paths, roots, Stage::Off, tools, false, cancel, |e| {
             events.push(e.clone());
         });
         (result, events)
@@ -818,6 +951,42 @@ mod tests {
         assert!(row.sha256.is_some() && row.duration_ms.is_some());
     }
 
+    #[test]
+    fn failed_videos_are_retried_only_with_tools() {
+        let (_dir, paths, tree) = setup();
+        let clip = with_clip(&tree);
+        let roots = [tree];
+        let never = AtomicBool::new(false);
+        run_tools(&paths, &roots, &NO_TOOLS, &never).0.unwrap();
+        let sha256 = meta::sha256(&clip, &never).unwrap();
+        catalog::open(&paths.catalog_db())
+            .unwrap()
+            .execute(
+                "UPDATE images SET sha256 = ?1, error = 'video: injected' WHERE kind = 'video'",
+                [sha256],
+            )
+            .unwrap();
+        let broken = row(&paths, &clip);
+        assert!(broken.sha256.is_some());
+
+        let retry = |tools: &Tools| {
+            run_with(&paths, &roots, Stage::Off, tools, true, &never, |_| {})
+                .unwrap()
+                .stats
+        };
+        let stats = retry(&NO_TOOLS);
+        assert_eq!((stats.hashed, stats.changed), (0, 0));
+        assert_eq!(row(&paths, &clip), broken);
+
+        if !video::tools_present() {
+            return;
+        }
+        assert_eq!(retry(&Tools::SYSTEM).changed, 1);
+        let after = row(&paths, &clip);
+        assert_eq!((after.sha256, after.error), (sha256, None));
+        assert_eq!(after.duration_ms, Some(1000));
+    }
+
     /// Every image yields one counted face and one too small to count.
     #[derive(Default)]
     struct Fake {
@@ -866,13 +1035,18 @@ mod tests {
     }
 
     fn run_fake(paths: &Paths, roots: &[PathBuf], fake: &Fake) -> Summary {
-        run_fake_events(paths, roots, fake).0
+        run_fake_events(paths, roots, fake, false).0
+    }
+
+    fn retry_fake(paths: &Paths, roots: &[PathBuf], fake: &Fake) -> Summary {
+        run_fake_events(paths, roots, fake, true).0
     }
 
     fn run_fake_events(
         paths: &Paths,
         roots: &[PathBuf],
         fake: &Fake,
+        retry_errors: bool,
     ) -> (Summary, Vec<IndexEvent>) {
         let load = || -> anyhow::Result<Models> {
             fake.loads.fetch_add(1, Ordering::SeqCst);
@@ -899,6 +1073,7 @@ mod tests {
             roots,
             stage,
             &NO_TOOLS,
+            retry_errors,
             &AtomicBool::new(false),
             |e| {
                 events.push(e.clone());
@@ -906,6 +1081,97 @@ mod tests {
         )
         .unwrap();
         (summary, events)
+    }
+
+    /// Takes 200 ms per image and finds nothing.
+    #[derive(Clone, Default)]
+    struct SlowDetector {
+        calls: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+        most: Arc<AtomicUsize>,
+    }
+
+    impl FaceDetector for SlowDetector {
+        fn detect(&self, _image: &RgbImage) -> anyhow::Result<Vec<Detection>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(active, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(200));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
+
+    /// Indexes `images` more files with distinct content.
+    fn run_slow(
+        paths: &Paths,
+        tree: &Path,
+        images: usize,
+    ) -> (Result<Summary, Error>, SlowDetector) {
+        for i in 0..images {
+            let [low, high, ..] = i.to_le_bytes();
+            RgbImage::from_pixel(16, 16, image::Rgb([low, high, 0]))
+                .save(tree.join(format!("{i}.png")))
+                .unwrap();
+        }
+        let detector = SlowDetector::default();
+        let load = || -> anyhow::Result<Models> {
+            Ok(Models {
+                detector: Box::new(detector.clone()),
+                embedder: Box::new(FakeEmbedder),
+            })
+        };
+        let models_dir = paths.models_dir();
+        let stage = Stage::On(Setup {
+            name: "fake",
+            detector: "fake-detector",
+            dim: 4,
+            models_dir: &models_dir,
+            load: &load,
+            config: &config::Faces::default(),
+        });
+        let result = run_with(
+            paths,
+            &[tree.to_owned()],
+            stage,
+            &NO_TOOLS,
+            false,
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        (result, detector)
+    }
+
+    #[test]
+    fn face_workers_stop_once_the_writer_failed() {
+        let (_dir, paths, tree) = setup();
+        catalog::open(&paths.catalog_db())
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_scans BEFORE INSERT ON face_scans
+                 BEGIN SELECT RAISE(ABORT, 'no scans'); END",
+            )
+            .unwrap();
+        // 3 s of work per core, well past the writer's first flush after 1 s
+        let cores = thread::available_parallelism().unwrap().get();
+        let images = cores * 15;
+        let (result, detector) = run_slow(&paths, &tree, images);
+        assert!(matches!(result, Err(Error::Db(_))), "{result:?}");
+        let scanned = detector.calls.load(Ordering::SeqCst);
+        assert!(scanned < images, "{scanned} of {images} images scanned");
+    }
+
+    #[test]
+    fn face_scans_use_every_core() {
+        let cores = thread::available_parallelism().unwrap().get();
+        if cores <= 4 {
+            return;
+        }
+        let (_dir, paths, tree) = setup();
+        let (result, detector) = run_slow(&paths, &tree, cores * 3);
+        assert_eq!(result.unwrap().failures, []);
+        let most = detector.most.load(Ordering::SeqCst);
+        assert!(most > 4, "at most {most} scans at once");
     }
 
     fn face_events(events: &[IndexEvent]) -> (Option<usize>, Vec<(PathBuf, usize)>) {
@@ -953,7 +1219,7 @@ mod tests {
         let before = contents(&tree);
 
         let fake = Fake::default();
-        let (summary, events) = run_fake_events(&paths, &roots, &fake);
+        let (summary, events) = run_fake_events(&paths, &roots, &fake, false);
         assert_eq!(
             face_events(&events),
             (
@@ -1056,7 +1322,7 @@ mod tests {
         let (_dir, paths, tree) = setup();
         fs::write(tree.join("broken.jpg"), b"not a jpeg").unwrap();
         let fake = Fake::default();
-        let (summary, events) = run_fake_events(&paths, std::slice::from_ref(&tree), &fake);
+        let (summary, events) = run_fake_events(&paths, std::slice::from_ref(&tree), &fake, false);
         assert_eq!(summary.stats.faces_scanned, 3);
         assert_eq!(face_events(&events).1[0], (tree.join("broken.jpg"), 0));
         assert!(
@@ -1094,6 +1360,252 @@ mod tests {
 
         let summary = run_fake(&paths, &roots, &Fake::default());
         assert_eq!(summary.stats.faces_scanned, 2);
+    }
+
+    fn row(paths: &Paths, path: &Path) -> Image {
+        let conn = catalog::open(&paths.catalog_db()).unwrap();
+        images::get_by_path(&conn, path).unwrap().unwrap()
+    }
+
+    const INJECTED: &str = "thumbnail: injected";
+
+    /// Leaves the content at `path` as a failed read does: an error, no dimensions, and scans that found nothing.
+    fn break_content(paths: &Paths, path: &Path) {
+        let sha256 = row(paths, path).sha256.unwrap();
+        let conn = catalog::open(&paths.catalog_db()).unwrap();
+        conn.execute(
+            "UPDATE images SET error = ?2, width = NULL, height = NULL WHERE sha256 = ?1",
+            rusqlite::params![sha256, INJECTED],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM faces WHERE sha256 = ?1", [sha256])
+            .unwrap();
+        conn.execute(
+            "UPDATE geo_scans SET lat = NULL, lon = NULL WHERE sha256 = ?1",
+            [sha256],
+        )
+        .unwrap();
+    }
+
+    /// Stored faces of the content at `path`, and whether it has coordinates.
+    fn scanned(paths: &Paths, path: &Path) -> (u64, bool) {
+        let conn = catalog::open(&paths.catalog_db()).unwrap();
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM faces WHERE sha256 = i.sha256),
+                    (SELECT lat IS NOT NULL FROM geo_scans WHERE sha256 = i.sha256)
+             FROM images i WHERE path = ?1",
+            [path.to_str().unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn retry_recovers_a_failed_file() {
+        let (_dir, paths, tree) = setup();
+        with_gps(&tree);
+        let gps = tree.join("gps.jpg");
+        let roots = [tree];
+        let fake = Fake::default();
+        run_fake(&paths, &roots, &fake);
+        catalog::open(&paths.catalog_db())
+            .unwrap()
+            .execute("UPDATE images SET hidden_at = 5", [])
+            .unwrap();
+        let (clean, found) = (row(&paths, &gps), scanned(&paths, &gps));
+        assert_eq!(found, (2, true));
+        break_content(&paths, &gps);
+        let broken = row(&paths, &gps);
+
+        let stats = run_fake(&paths, &roots, &fake).stats;
+        assert_eq!((stats.hashed, stats.faces_scanned), (0, 0));
+        assert_eq!(row(&paths, &gps), broken);
+        assert_eq!(scanned(&paths, &gps), (0, false));
+
+        let stats = retry_fake(&paths, &roots, &fake).stats;
+        assert_eq!((stats.hashed, stats.changed, stats.failed), (1, 1, 0));
+        assert_eq!(row(&paths, &gps), clean);
+        assert_eq!(scanned(&paths, &gps), found);
+    }
+
+    #[test]
+    fn touched_failed_file_recovers_on_a_plain_run() {
+        let (_dir, paths, tree) = setup();
+        with_gps(&tree);
+        let gps = tree.join("gps.jpg");
+        let roots = [tree];
+        let fake = Fake::default();
+        run_fake(&paths, &roots, &fake);
+        break_content(&paths, &gps);
+
+        fs::File::options()
+            .write(true)
+            .open(&gps)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        run_fake(&paths, &roots, &fake);
+        let after = row(&paths, &gps);
+        assert_eq!((after.error, after.width.is_some()), (None, true));
+        assert_eq!(scanned(&paths, &gps), (2, true));
+    }
+
+    #[test]
+    fn moved_failed_file_keeps_its_error_until_a_retry() {
+        let (_dir, paths, tree) = setup();
+        with_gps(&tree);
+        let (gps, moved) = (tree.join("gps.jpg"), tree.join("moved.jpg"));
+        let roots = [tree];
+        let fake = Fake::default();
+        run_fake(&paths, &roots, &fake);
+        let id = row(&paths, &gps).id;
+        break_content(&paths, &gps);
+
+        fs::rename(&gps, &moved).unwrap();
+        assert_eq!(run_fake(&paths, &roots, &fake).stats.moved, 1);
+        let after = row(&paths, &moved);
+        assert_eq!((after.id, after.width), (id, None));
+        assert_eq!(after.error.as_deref(), Some(INJECTED));
+        assert_eq!(scanned(&paths, &moved), (0, false));
+
+        retry_fake(&paths, &roots, &fake);
+        let after = row(&paths, &moved);
+        assert_eq!((after.id, after.error), (id, None));
+        assert!(after.width.is_some());
+        assert_eq!(scanned(&paths, &moved), (2, true));
+    }
+
+    #[test]
+    fn copies_of_a_missing_failed_file_recover() {
+        let (_dir, paths, tree) = setup();
+        with_gps(&tree);
+        let (gps, copy) = (tree.join("gps.jpg"), tree.join("copy.jpg"));
+        fs::copy(&gps, &copy).unwrap();
+        let roots = [tree.clone()];
+        let fake = Fake::default();
+        run_fake(&paths, &roots, &fake);
+        break_content(&paths, &gps);
+        fs::remove_file(&copy).unwrap();
+        run_fake(&paths, &roots, &fake);
+        let gone = row(&paths, &copy);
+        assert_eq!(gone.status, Status::Missing);
+        assert_eq!(gone.error.as_deref(), Some(INJECTED));
+
+        retry_fake(&paths, &roots, &fake);
+        let after = row(&paths, &gps);
+        assert_eq!((after.error, after.width.is_some()), (None, true));
+
+        let touched = fs::File::options().write(true).open(&gps).unwrap();
+        touched
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(run_fake(&paths, &roots, &fake).stats.changed, 1);
+        let after = row(&paths, &gps);
+        assert_eq!((&after.error, after.width.is_some()), (&None, true));
+
+        // the clean row is taken over before the failed one
+        let moved = tree.join("moved.jpg");
+        fs::rename(&gps, &moved).unwrap();
+        run_fake(&paths, &roots, &fake);
+        let clean = row(&paths, &moved);
+        assert_eq!((clean.id, &clean.error), (after.id, &None));
+
+        // an error that came with a row stays off the other copies
+        let back = tree.join("back.jpg");
+        fs::copy(&moved, &back).unwrap();
+        run_fake(&paths, &roots, &fake);
+        let after = row(&paths, &back);
+        assert_eq!(after.id, gone.id);
+        assert_eq!(after.error.as_deref(), Some(INJECTED));
+        assert_eq!(row(&paths, &moved), clean);
+    }
+
+    #[test]
+    fn moved_file_takes_over_its_own_row_before_an_older_missing_copy() {
+        let (_dir, paths, tree) = setup();
+        let (png, copy) = (tree.join("png.png"), tree.join("copy.png"));
+        fs::copy(&png, &copy).unwrap();
+        let roots = [tree.clone()];
+        let never = AtomicBool::new(false);
+        run(&paths, &roots, &off(), &never, |_| {}).unwrap();
+        fs::remove_file(&copy).unwrap();
+        run(&paths, &roots, &off(), &never, |_| {}).unwrap();
+        let hidden = row(&paths, &png).id;
+        catalog::open(&paths.catalog_db())
+            .unwrap()
+            .execute(
+                "UPDATE images SET hidden_at = 5, error = 'injected' WHERE id = ?1",
+                [hidden.0],
+            )
+            .unwrap();
+
+        let moved = tree.join("moved.png");
+        fs::rename(&png, &moved).unwrap();
+        run(&paths, &roots, &off(), &never, |_| {}).unwrap();
+        let after = row(&paths, &moved);
+        assert_eq!((after.id, after.hidden_at), (hidden, Some(5)));
+        assert_eq!(after.error.as_deref(), Some("injected"));
+    }
+
+    #[test]
+    fn retry_keeps_faces_marks_and_coordinates() {
+        type Face = (i64, Option<i64>, Option<String>, bool);
+        fn faces_of(paths: &Paths) -> Vec<Face> {
+            let conn = catalog::open(&paths.catalog_db()).unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, person_id, assigned_by, not_a_face FROM faces ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+        let (_dir, paths, tree) = setup();
+        with_gps(&tree);
+        let gps = tree.join("gps.jpg");
+        let roots = [tree.clone()];
+        let fake = Fake::default();
+        run_fake(&paths, &roots, &fake);
+        let sha256 = |name: &str| row(&paths, &tree.join(name)).sha256.unwrap();
+        let (jpeg, png) = (sha256("jpeg.jpg"), sha256("png.png"));
+        let conn = catalog::open(&paths.catalog_db()).unwrap();
+        // a second model that found nothing in any of them
+        conn.execute_batch(
+            "INSERT INTO people (id, model_id) SELECT 99, id FROM face_models;
+             INSERT INTO face_models (id, name, detector, dim) VALUES (98, 'other', 'd', 4);
+             INSERT INTO face_scans SELECT sha256, 98 FROM images;
+             UPDATE images SET error = 'injected';",
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE faces SET person_id = 99, assigned_by = 'manual' WHERE sha256 = ?1",
+            [jpeg],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE faces SET person_id = NULL, assigned_by = 'manual', not_a_face = 1
+             WHERE sha256 = ?1",
+            [png],
+        )
+        .unwrap();
+        let before = faces_of(&paths);
+        assert_eq!(before.len(), 6);
+
+        let (summary, events) = run_fake_events(&paths, &roots, &fake, true);
+        assert_eq!((summary.stats.changed, summary.stats.failed), (3, 0));
+        assert_eq!(face_events(&events), (None, vec![]));
+        assert_eq!(faces_of(&paths), before);
+        assert_eq!(scanned(&paths, &gps), (2, true));
+        assert!(events.contains(&IndexEvent::GeoPending { images: 2 }));
+        let scans: Vec<i64> = conn
+            .prepare("SELECT model_id FROM face_scans")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(scans.len(), 3);
+        assert!(!scans.contains(&98));
     }
 
     #[test]
@@ -1166,6 +1678,7 @@ mod tests {
             &roots,
             stage,
             &NO_TOOLS,
+            false,
             &AtomicBool::new(false),
             |_| {},
         )
@@ -1422,6 +1935,21 @@ mod tests {
         crate::geo::fixtures::build(&paths.data_dir, &cities());
     }
 
+    fn empty_gazetteer(dir: &Path) -> GeoDb {
+        use crate::geo::fixtures::{ADMIN1, COUNTRIES};
+
+        let path = dir.join("empty.db");
+        crate::geo::build(
+            &path,
+            vec![crate::geo::Rows::all("cities1000.txt", &b""[..])],
+            ADMIN1.as_bytes(),
+            COUNTRIES.as_bytes(),
+            0,
+        )
+        .unwrap();
+        GeoDb::open(&path).unwrap().unwrap()
+    }
+
     fn located(paths: &Paths, path: &Path) -> Option<(Option<i64>, Source)> {
         let conn = catalog::open(&paths.catalog_db()).unwrap();
         let sha256: Sha256 = conn
@@ -1556,8 +2084,6 @@ mod tests {
 
     #[test]
     fn resolve_pages_past_unplaceable_scans_and_stops_on_cancel() {
-        use crate::geo::fixtures::{ADMIN1, COUNTRIES};
-
         let (dir, mut conn) = catalog::temp();
         let shas: Vec<Sha256> = (0..=500_u16)
             .map(|i| {
@@ -1571,16 +2097,7 @@ mod tests {
                 crate::catalog::geo::insert_scan(tx, sha, Some((38.7223, -9.1393)))
             })
         });
-        let empty = dir.path().join("empty.db");
-        crate::geo::build(
-            &empty,
-            vec![crate::geo::Rows::all("cities1000.txt", &b""[..])],
-            ADMIN1.as_bytes(),
-            COUNTRIES.as_bytes(),
-            0,
-        )
-        .unwrap();
-        let empty = GeoDb::open(&empty).unwrap().unwrap();
+        let empty = empty_gazetteer(dir.path());
         let full = crate::geo::fixtures::build(dir.path(), &cities());
 
         let cancel = AtomicBool::new(true);
@@ -1597,6 +2114,31 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn nothing_to_write_needs_no_write_lock() {
+        use crate::catalog::geo::{insert_scan, tests::place, upsert_place};
+
+        let (dir, mut conn) = catalog::temp();
+        catalog::edit(&mut conn, |tx| {
+            insert_scan(tx, &[1; 32], Some((38.7223, -9.1393)))?;
+            upsert_place(tx, &place(9, "Elsewhere"))
+        });
+        let empty = empty_gazetteer(dir.path());
+        let other = catalog::open(&dir.path().join("catalog.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        conn.busy_timeout(Duration::ZERO).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut writer = Writer::new(&mut conn, |_: &IndexEvent| {}, RunStats::default(), &cancel);
+        assert!(writer.resolve(&empty, dir.path()).unwrap());
+        let filled = writer.backfill_places(&empty, dir.path()).unwrap();
+        assert_eq!(filled, Some(0));
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        assert!(writer.drain(Vec::new(), rx).unwrap());
+        assert_eq!(writer.failures, []);
     }
 
     #[test]
